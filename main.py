@@ -3,7 +3,7 @@ from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
 from typing import List, Optional, Union
 from pydantic import ValidationError
 from sqlmodel import Field, Session, SQLModel, create_engine, select, Relationship
-from sqlalchemy import BigInteger, func, Index
+from sqlalchemy import BigInteger, func, Index, text
 from sqlalchemy.orm import aliased
 import uvicorn
 import uuid
@@ -27,6 +27,33 @@ def create_db_and_tables():
     #仅用于修改数据库，清库时使用，正常使用需要注释掉
     #SQLModel.metadata.drop_all(engine)
     
+    with engine.connect() as conn:
+        # 1. 尝试开启 PostGIS 空间数据库扩展
+        try:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
+            conn.commit()
+            print("PostGIS extension enabled successfully.")
+        except Exception as e:
+            print("Notice when enabling PostGIS extension:", e)
+            
+        # 2. 数据库结构自动平滑迁移 (向下兼容已有旧表，补齐字段)
+        alter_statements = [
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS address_text VARCHAR;",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS place_id VARCHAR;",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS formatted_address VARCHAR;",
+            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS address_text VARCHAR;",
+            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS place_id VARCHAR;",
+            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS formatted_address VARCHAR;",
+            "CREATE INDEX IF NOT EXISTS ix_task_place_id ON task (place_id);",
+            "CREATE INDEX IF NOT EXISTS ix_supply_place_id ON supply (place_id);"
+        ]
+        for sql in alter_statements:
+            try:
+                conn.execute(text(sql))
+                conn.commit()
+            except Exception as e:
+                print(f"Migration notice ({sql}):", e)
+
     SQLModel.metadata.create_all(engine)
 
 def get_session():
@@ -43,6 +70,9 @@ class Task(SQLModel, table=True):
     cover_image_url: Optional[str] = Field(None, description="封面图片URL")
     lat: float = Field(..., description="纬度")
     lng: float = Field(..., description="经度")
+    address_text: Optional[str] = Field(default=None, description="人类可读地址描述")
+    place_id: Optional[str] = Field(default=None, index=True, description="Google Place ID")
+    formatted_address: Optional[str] = Field(default=None, description="格式化标准地址")
     budget: float = Field(..., description="预算")
     status: str = Field("created", description="状态: created, matched, live_start, live_end, paied, canceled, timeout")
     created_at: datetime = Field(...)
@@ -57,6 +87,9 @@ class Supply(SQLModel, table=True):
     cover_image_url: Optional[str] = Field(None, description="封面图片URL")
     lat: float
     lng: float
+    address_text: Optional[str] = Field(default=None, description="人类可读地址描述")
+    place_id: Optional[str] = Field(default=None, index=True, description="Google Place ID")
+    formatted_address: Optional[str] = Field(default=None, description="格式化标准地址")
     rating: float
     price: float = Field(default=0.0, description="价格")
     status: str = Field(default="created", description="状态: created, matched, live_start, live_end, paied, canceled, timeout")
@@ -67,10 +100,12 @@ class Supply(SQLModel, table=True):
 class TaskRead(Task):
     nickname: Optional[str] = None
     avatar: Optional[str] = None
+    distance_km: Optional[float] = Field(default=None, description="距当前位置的距离(km)")
 
 class SupplyRead(Supply):
     nickname: Optional[str] = None
     avatar: Optional[str] = None
+    distance_km: Optional[float] = Field(default=None, description="距当前位置的距离(km)")
 
 class SocialAccount(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -257,7 +292,12 @@ async def get_feed(
             item = SupplyRead.model_validate(supply)
             item.nickname = nickname
             item.avatar = avatar
+            if user_lat is not None and user_lng is not None:
+                item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
             items.append(item)
+            
+        if user_lat is not None and user_lng is not None:
+            items = sorted(items, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
     else:
         # 供给者看“谁想看什么”
         # pyrefly: ignore [bad-argument-type]
@@ -267,10 +307,12 @@ async def get_feed(
             item = TaskRead.model_validate(task)
             item.nickname = nickname
             item.avatar = avatar
+            if user_lat is not None and user_lng is not None:
+                item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
             items.append(item)
             
         if user_lat is not None and user_lng is not None:
-            items = sorted(items, key=lambda x: haversine_distance(user_lat, user_lng, x.lat, x.lng))
+            items = sorted(items, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
         
     return items
 
@@ -448,6 +490,8 @@ async def cancel_entry(
 @app.get("/task/{task_id}", response_model=TaskRead)
 async def get_task_detail(
     task_id: int,
+    user_lat: Optional[float] = Query(None, description="用户当前纬度"),
+    user_lng: Optional[float] = Query(None, description="用户当前经度"),
     session: Session = Depends(get_session)
 ):
     """
@@ -462,11 +506,15 @@ async def get_task_detail(
     item = TaskRead.model_validate(task)
     item.nickname = nickname
     item.avatar = avatar
+    if user_lat is not None and user_lng is not None:
+        item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
     return item
 
 @app.get("/supply/{supply_id}", response_model=SupplyRead)
 async def get_supply_detail(
     supply_id: int,
+    user_lat: Optional[float] = Query(None, description="用户当前纬度"),
+    user_lng: Optional[float] = Query(None, description="用户当前经度"),
     session: Session = Depends(get_session)
 ):
     """
@@ -481,6 +529,8 @@ async def get_supply_detail(
     item = SupplyRead.model_validate(supply)
     item.nickname = nickname
     item.avatar = avatar
+    if user_lat is not None and user_lng is not None:
+        item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
     return item
 
 @app.get("/search")
@@ -506,8 +556,12 @@ async def search(
             item = SupplyRead.model_validate(supply)
             item.nickname = nickname
             item.avatar = avatar
+            if user_lat is not None and user_lng is not None:
+                item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
             results.append(item)
         target = "supply"
+        if user_lat is not None and user_lng is not None:
+            results = sorted(results, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
     else:
         # pyrefly: ignore [bad-argument-type, missing-attribute]
         db_results = session.exec(select(Task, User.nickname, User.avatar).join(User, Task.user_id == User.id).where(Task.title.contains(q)).where(Task.status == "created").where(Task.valid_to > now)).all()
@@ -516,10 +570,12 @@ async def search(
             item = TaskRead.model_validate(task)
             item.nickname = nickname
             item.avatar = avatar
+            if user_lat is not None and user_lng is not None:
+                item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
             results.append(item)
         target = "task"
         if user_lat is not None and user_lng is not None:
-            results = sorted(results, key=lambda x: haversine_distance(user_lat, user_lng, x.lat, x.lng))
+            results = sorted(results, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
 
     return {"query": q, "target": target, "results": results}
 
