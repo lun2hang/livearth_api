@@ -12,12 +12,14 @@ import time
 import json
 import os
 import stripe
+from dotenv import load_dotenv
 from datetime import datetime, timedelta
 import auth_utils
 from storage_utils import gcs_service
 from jose import jwt, JWTError
 import math
 
+load_dotenv()
 
 app = FastAPI(title="VisionUber API")
 
@@ -1457,7 +1459,15 @@ async def ack_read_message(
 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-if STRIPE_SECRET_KEY:
+
+# 只有当配置了真实有效的 Stripe Secret Key 时才启用真实的 SDK 调用
+IS_STRIPE_CONFIGURED = bool(
+    STRIPE_SECRET_KEY 
+    and not STRIPE_SECRET_KEY.startswith("YOUR_STRIPE") 
+    and "你的密钥" not in STRIPE_SECRET_KEY
+)
+
+if IS_STRIPE_CONFIGURED:
     stripe.api_key = STRIPE_SECRET_KEY
 
 @app.post("/stripe/setup-intent", response_model=SetupIntentResponse)
@@ -1468,7 +1478,7 @@ async def create_setup_intent(
     """
     消费者绑卡接口：获取 Stripe SetupIntent client_secret
     """
-    if not STRIPE_SECRET_KEY:
+    if not IS_STRIPE_CONFIGURED:
         mock_customer_id = current_user.stripe_customer_id or f"cus_mock_{current_user.id[:8]}"
         if not current_user.stripe_customer_id:
             current_user.stripe_customer_id = mock_customer_id
@@ -1511,7 +1521,7 @@ async def create_connect_account_link(
     """
     供给者收款绑卡接口：创建/获取 Stripe Connect Express Account 并生成 Onboarding Link
     """
-    if not STRIPE_SECRET_KEY:
+    if not IS_STRIPE_CONFIGURED:
         mock_account_id = current_user.stripe_connect_id or f"acct_mock_{current_user.id[:8]}"
         if not current_user.stripe_connect_id:
             current_user.stripe_connect_id = mock_account_id
@@ -1559,7 +1569,7 @@ async def get_stripe_status(
     """
     获取当前用户支付绑卡与收款账号状态
     """
-    if current_user.stripe_connect_id and not current_user.stripe_connect_onboarded and STRIPE_SECRET_KEY:
+    if current_user.stripe_connect_id and not current_user.stripe_connect_onboarded and IS_STRIPE_CONFIGURED:
         try:
             account = stripe.Account.retrieve(current_user.stripe_connect_id)
             if getattr(account, "details_submitted", False) or getattr(account, "payouts_enabled", False):
@@ -1589,7 +1599,8 @@ async def stripe_webhook(
     sig_header = request.headers.get("Stripe-Signature", "")
 
     event = None
-    if STRIPE_WEBHOOK_SECRET and STRIPE_SECRET_KEY:
+    if STRIPE_WEBHOOK_SECRET and IS_STRIPE_CONFIGURED:
+
         try:
             event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
         except Exception as e:
