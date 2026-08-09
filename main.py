@@ -204,6 +204,16 @@ class UserInfo(SQLModel):
     nickname: Optional[str] = None
     avatar: Optional[str] = None
 
+class UserProfilePublic(SQLModel):
+    user_id: str = Field(description="用户ID")
+    username: str = Field(description="用户名")
+    nickname: Optional[str] = Field(None, description="用户昵称")
+    avatar: Optional[str] = Field(None, description="头像URL")
+    history_supplies_count: int = Field(0, description="历史发布供给数量")
+    history_tasks_count: int = Field(0, description="历史发布需求数量")
+    successful_deals_count: int = Field(0, description="历史成功的成单数")
+
+
 class OrderWithDetails(SQLModel):
     id: int
     consumer: UserInfo
@@ -859,7 +869,50 @@ async def update_avatar(
 
     return {"status": "success", "avatar_url": avatar_url}
 
+@app.get("/users/{user_id}/profile", response_model=UserProfilePublic)
+async def get_user_profile(
+    user_id: str,
+    session: Session = Depends(get_session)
+):
+    """
+    获取可对外的个人页只读信息 (头像、昵称、历史发布供给数量、历史发布需求数量、历史成功的成单数)
+    """
+    user = session.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # 1. 历史发布供给数量
+    supplies_count = session.exec(
+        select(func.count()).select_from(Supply).where(Supply.user_id == user_id)
+    ).one()
+
+    # 2. 历史发布需求数量
+    tasks_count = session.exec(
+        select(func.count()).select_from(Task).where(Task.user_id == user_id)
+    ).one()
+
+    # 3. 历史成功的成单数 (状态为 matched, live_start, live_end, paied 等非取消/非超时订单)
+    deals_count = session.exec(
+        select(func.count())
+        .select_from(Order)
+        .where(
+            (Order.consumer_id == user_id) | (Order.provider_id == user_id)
+        )
+        .where(Order.status.in_(["matched", "live_start", "live_end", "paied"]))
+    ).one()
+
+    return UserProfilePublic(
+        user_id=user.id,
+        username=user.username,
+        nickname=user.nickname or user.username,
+        avatar=user.avatar,
+        history_supplies_count=supplies_count,
+        history_tasks_count=tasks_count,
+        successful_deals_count=deals_count
+    )
+
 # --- 订单系统路由 ---
+
 
 @app.post("/orders/task/{task_id}/accept")
 async def accept_task(
