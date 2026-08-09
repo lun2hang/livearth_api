@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Query, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import FastAPI, Query, Depends, HTTPException, status, UploadFile, File, Form, Request
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer 
 from typing import List, Optional, Union
 from pydantic import ValidationError
@@ -10,11 +10,14 @@ import uuid
 import urllib.request
 import time
 import json
+import os
+import stripe
 from datetime import datetime, timedelta
 import auth_utils
 from storage_utils import gcs_service
 from jose import jwt, JWTError
 import math
+
 
 app = FastAPI(title="VisionUber API")
 
@@ -45,7 +48,10 @@ def create_db_and_tables():
             "ALTER TABLE supply ADD COLUMN IF NOT EXISTS place_id VARCHAR;",
             "ALTER TABLE supply ADD COLUMN IF NOT EXISTS formatted_address VARCHAR;",
             "CREATE INDEX IF NOT EXISTS ix_task_place_id ON task (place_id);",
-            "CREATE INDEX IF NOT EXISTS ix_supply_place_id ON supply (place_id);"
+            "CREATE INDEX IF NOT EXISTS ix_supply_place_id ON supply (place_id);",
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_customer_id VARCHAR;',
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_id VARCHAR;',
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_onboarded BOOLEAN DEFAULT FALSE;'
         ]
         for sql in alter_statements:
             try:
@@ -122,6 +128,9 @@ class User(SQLModel, table=True):
     hashed_password: Optional[str] = Field(None, description="加密后的密码")
     avatar: Optional[str] = Field(None, description="头像URL")
     status: str = Field(default="active", description="账号状态: active, suspended")
+    stripe_customer_id: Optional[str] = Field(default=None, description="Stripe Customer ID (Consumer/付款方)")
+    stripe_connect_id: Optional[str] = Field(default=None, description="Stripe Connected Account ID (Provider/收款方)")
+    stripe_connect_onboarded: bool = Field(default=False, description="Stripe Connect KYC Onboarding 状态")
     created_at: datetime = Field(default_factory=datetime.utcnow)
     
     # 关联多个三方账号
@@ -212,6 +221,22 @@ class UserProfilePublic(SQLModel):
     history_supplies_count: int = Field(0, description="历史发布供给数量")
     history_tasks_count: int = Field(0, description="历史发布需求数量")
     successful_deals_count: int = Field(0, description="历史成功的成单数")
+
+class SetupIntentResponse(SQLModel):
+    client_secret: str
+    customer_id: str
+
+class ConnectAccountLinkResponse(SQLModel):
+    url: str
+    account_id: str
+
+class StripeStatusResponse(SQLModel):
+    has_customer_id: bool
+    has_connect_account: bool
+    stripe_connect_onboarded: bool
+    stripe_customer_id: Optional[str] = None
+    stripe_connect_id: Optional[str] = None
+
 
 
 class OrderWithDetails(SQLModel):
@@ -1428,5 +1453,178 @@ async def ack_read_message(
     session.commit()
     return {"status": "success"}
 
+# --- Stripe 支付 & 收款 (Connect Express) 路由 ---
+
+STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
+STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+if STRIPE_SECRET_KEY:
+    stripe.api_key = STRIPE_SECRET_KEY
+
+@app.post("/stripe/setup-intent", response_model=SetupIntentResponse)
+async def create_setup_intent(
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """
+    消费者绑卡接口：获取 Stripe SetupIntent client_secret
+    """
+    if not STRIPE_SECRET_KEY:
+        mock_customer_id = current_user.stripe_customer_id or f"cus_mock_{current_user.id[:8]}"
+        if not current_user.stripe_customer_id:
+            current_user.stripe_customer_id = mock_customer_id
+            session.add(current_user)
+            session.commit()
+        return SetupIntentResponse(
+            client_secret=f"seti_mock_secret_{uuid.uuid4().hex[:12]}",
+            customer_id=mock_customer_id
+        )
+
+    try:
+        if not current_user.stripe_customer_id:
+            customer = stripe.Customer.create(
+                email=current_user.email,
+                name=current_user.nickname or current_user.username,
+                metadata={"user_id": current_user.id}
+            )
+            current_user.stripe_customer_id = customer.id
+            session.add(current_user)
+            session.commit()
+
+        setup_intent = stripe.SetupIntent.create(
+            customer=current_user.stripe_customer_id,
+            payment_method_types=["card"]
+        )
+        return SetupIntentResponse(
+            client_secret=setup_intent.client_secret,
+            customer_id=current_user.stripe_customer_id
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Stripe SetupIntent error: {str(e)}")
+
+@app.post("/stripe/connect/account-link", response_model=ConnectAccountLinkResponse)
+async def create_connect_account_link(
+    refresh_url: Optional[str] = Query(default="https://livearth.app/stripe/refresh"),
+    return_url: Optional[str] = Query(default="https://livearth.app/stripe/return"),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """
+    供给者收款绑卡接口：创建/获取 Stripe Connect Express Account 并生成 Onboarding Link
+    """
+    if not STRIPE_SECRET_KEY:
+        mock_account_id = current_user.stripe_connect_id or f"acct_mock_{current_user.id[:8]}"
+        if not current_user.stripe_connect_id:
+            current_user.stripe_connect_id = mock_account_id
+            session.add(current_user)
+            session.commit()
+        return ConnectAccountLinkResponse(
+            url=f"https://connect.stripe.com/express/onboarding/mock_{mock_account_id}",
+            account_id=mock_account_id
+        )
+
+    try:
+        if not current_user.stripe_connect_id:
+            account = stripe.Account.create(
+                type="express",
+                country="US",
+                email=current_user.email,
+                capabilities={
+                    "card_payments": {"requested": True},
+                    "transfers": {"requested": True}
+                },
+                metadata={"user_id": current_user.id}
+            )
+            current_user.stripe_connect_id = account.id
+            session.add(current_user)
+            session.commit()
+
+        account_link = stripe.AccountLink.create(
+            account=current_user.stripe_connect_id,
+            refresh_url=refresh_url,
+            return_url=return_url,
+            type="account_onboarding"
+        )
+        return ConnectAccountLinkResponse(
+            url=account_link.url,
+            account_id=current_user.stripe_connect_id
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Stripe Connect error: {str(e)}")
+
+@app.get("/stripe/connect/status", response_model=StripeStatusResponse)
+async def get_stripe_status(
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """
+    获取当前用户支付绑卡与收款账号状态
+    """
+    if current_user.stripe_connect_id and not current_user.stripe_connect_onboarded and STRIPE_SECRET_KEY:
+        try:
+            account = stripe.Account.retrieve(current_user.stripe_connect_id)
+            if getattr(account, "details_submitted", False) or getattr(account, "payouts_enabled", False):
+                current_user.stripe_connect_onboarded = True
+                session.add(current_user)
+                session.commit()
+        except Exception as e:
+            print(f"Notice fetching Stripe account status: {e}")
+
+    return StripeStatusResponse(
+        has_customer_id=bool(current_user.stripe_customer_id),
+        has_connect_account=bool(current_user.stripe_connect_id),
+        stripe_connect_onboarded=current_user.stripe_connect_onboarded,
+        stripe_customer_id=current_user.stripe_customer_id,
+        stripe_connect_id=current_user.stripe_connect_id
+    )
+
+@app.post("/stripe/webhook")
+async def stripe_webhook(
+    request: Request,
+    session: Session = Depends(get_session)
+):
+    """
+    Stripe Webhook 回调路由
+    """
+    payload = await request.body()
+    sig_header = request.headers.get("Stripe-Signature", "")
+
+    event = None
+    if STRIPE_WEBHOOK_SECRET and STRIPE_SECRET_KEY:
+        try:
+            event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Webhook Error: {str(e)}")
+    else:
+        try:
+            event = json.loads(payload.decode("utf-8"))
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid payload: {str(e)}")
+
+    event_type = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
+    event_data = event.get("data", {}).get("object", {}) if isinstance(event, dict) else getattr(getattr(event, "data", None), "object", None)
+
+    if event_type == "account.updated" and event_data:
+        account_id = event_data.get("id") if isinstance(event_data, dict) else getattr(event_data, "id", None)
+        details_submitted = event_data.get("details_submitted") if isinstance(event_data, dict) else getattr(event_data, "details_submitted", False)
+        if account_id:
+            user = session.exec(select(User).where(User.stripe_connect_id == account_id)).first()
+            if user and details_submitted:
+                user.stripe_connect_onboarded = True
+                session.add(user)
+                session.commit()
+
+    elif event_type == "payment_intent.succeeded" and event_data:
+        metadata = event_data.get("metadata") if isinstance(event_data, dict) else getattr(event_data, "metadata", {})
+        order_id = metadata.get("order_id") if isinstance(metadata, dict) else getattr(metadata, "order_id", None)
+        if order_id:
+            order = session.get(Order, int(order_id))
+            if order:
+                order.status = "paied"
+                session.add(order)
+                session.commit()
+
+    return {"status": "success"}
+
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8080)
+
