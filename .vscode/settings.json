@@ -3,12 +3,12 @@
   "python.terminal.activateEnvironment": true,
   "python.terminal.activateEnvInCurrentTerminal": true,
   "python.analysis.extraPaths": [
-    "${workspaceFolder}/venv/lib/python3.14/site-packages"
+    "${workspaceFolder}/venv/lib/python3.11/site-packages"
   ],
   "python.autoComplete.extraPaths": [
-    "${workspaceFolder}/venv/lib/python3.14/site-packages"
+    "${workspaceFolder}/venv/lib/python3.11/site-packages"
   ],
   "cursorpyright.analysis.extraPaths": [
-    "${workspaceFolder}/venv/lib/python3.14/site-packages"
+    "${workspaceFolder}/venv/lib/python3.11/site-packages"
   ]
 }

@@ -2,7 +2,7 @@ from fastapi import FastAPI, Query, Depends, HTTPException, status, UploadFile, 
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer 
 from typing import List, Optional, Union
 from pydantic import ValidationError
-from sqlmodel import Field, Session, SQLModel, create_engine, select, Relationship
+from sqlmodel import Field, Session, SQLModel, create_engine, select, Relationship, col
 from sqlalchemy import BigInteger, func, Index, text
 from sqlalchemy.orm import aliased
 import uvicorn
@@ -925,7 +925,7 @@ async def get_user_profile(
         .where(
             (Order.consumer_id == user_id) | (Order.provider_id == user_id)
         )
-        .where(Order.status.in_(["matched", "live_start", "live_end", "paied"]))
+        .where(col(Order.status).in_(["matched", "live_start", "live_end", "paied"]))
     ).one()
 
     return UserProfilePublic(
@@ -1513,8 +1513,8 @@ async def create_setup_intent(
 
 @app.post("/stripe/connect/account-link", response_model=ConnectAccountLinkResponse)
 async def create_connect_account_link(
-    refresh_url: Optional[str] = Query(default="https://livearth.app/stripe/refresh"),
-    return_url: Optional[str] = Query(default="https://livearth.app/stripe/return"),
+    refresh_url: str = Query(default="https://livearth.app/stripe/refresh"),
+    return_url: str = Query(default="https://livearth.app/stripe/return"),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
