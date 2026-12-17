@@ -1,4 +1,5 @@
-from fastapi import FastAPI, Query, Depends, HTTPException, status, UploadFile, File, Form, Request
+from fastapi import FastAPI, Query, Depends, HTTPException, status, UploadFile, File, Form, Request, Header
+from fastapi.responses import HTMLResponse
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer 
 from typing import List, Optional, Union
 from pydantic import ValidationError
@@ -11,10 +12,12 @@ import urllib.request
 import time
 import json
 import os
+import asyncio
 import stripe
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 import auth_utils
+import payment_service as ps
 from storage_utils import gcs_service
 from jose import jwt, JWTError
 import math
@@ -22,6 +25,7 @@ import math
 load_dotenv()
 
 app = FastAPI(title="VisionUber API")
+_housekeeping_task: Optional[asyncio.Task] = None
 
 # --- 数据库配置 ---
 
@@ -53,7 +57,27 @@ def create_db_and_tables():
             "CREATE INDEX IF NOT EXISTS ix_supply_place_id ON supply (place_id);",
             'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_customer_id VARCHAR;',
             'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_id VARCHAR;',
-            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_onboarded BOOLEAN DEFAULT FALSE;'
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_onboarded BOOLEAN DEFAULT FALSE;',
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS default_payment_method_id VARCHAR;',
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS card_brand VARCHAR;',
+            'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS card_last4 VARCHAR;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS currency VARCHAR DEFAULT \'usd\';',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS amount_cents INTEGER DEFAULT 0;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS captured_amount_cents INTEGER DEFAULT 0;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS platform_fee_cents INTEGER DEFAULT 0;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS provider_payout_cents INTEGER DEFAULT 0;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS payment_status VARCHAR DEFAULT \'unpaid\';',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS transfer_status VARCHAR DEFAULT \'none\';',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS stripe_payment_intent_id VARCHAR;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS stripe_charge_id VARCHAR;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS stripe_transfer_id VARCHAR;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS live_session_started_at TIMESTAMP;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS live_duration_seconds INTEGER DEFAULT 0;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS settlement_due_at TIMESTAMP;',
+            'ALTER TABLE "order" ADD COLUMN IF NOT EXISTS dispute_reason VARCHAR;',
+            'CREATE INDEX IF NOT EXISTS ix_order_stripe_pi ON "order" (stripe_payment_intent_id);',
+            'UPDATE "order" SET status = \'paid\' WHERE status = \'paied\';',
+            'UPDATE "order" SET amount_cents = CAST(ROUND(amount * 100) AS INTEGER) WHERE (amount_cents IS NULL OR amount_cents = 0) AND amount > 0;',
         ]
         for sql in alter_statements:
             try:
@@ -133,6 +157,9 @@ class User(SQLModel, table=True):
     stripe_customer_id: Optional[str] = Field(default=None, description="Stripe Customer ID (Consumer/付款方)")
     stripe_connect_id: Optional[str] = Field(default=None, description="Stripe Connected Account ID (Provider/收款方)")
     stripe_connect_onboarded: bool = Field(default=False, description="Stripe Connect KYC Onboarding 状态")
+    default_payment_method_id: Optional[str] = Field(default=None, description="默认绑定支付卡 PaymentMethod ID")
+    card_brand: Optional[str] = Field(default=None, description="默认支付卡品牌 (visa/mastercard等)")
+    card_last4: Optional[str] = Field(default=None, description="默认支付卡后四位")
     created_at: datetime = Field(default_factory=datetime.utcnow)
     
     # 关联多个三方账号
@@ -144,8 +171,35 @@ class Order(SQLModel, table=True):
     provider_id: str = Field(..., description="服务者ID", index=True)
     task_id: Optional[int] = Field(default=None, description="关联的需求ID", sa_type=BigInteger)
     supply_id: Optional[int] = Field(default=None, description="关联的供给ID", sa_type=BigInteger)
-    amount: float = Field(..., description="交易金额")
-    status: str = Field(default="matched", description="状态: matched, live_start, live_end, paied, canceled, timeout")
+    amount: float = Field(..., description="交易金额 (USD)")
+    currency: str = Field(default="usd", description="币种")
+    amount_cents: int = Field(default=0, description="订单金额 (美分)")
+    captured_amount_cents: int = Field(default=0, description="实际扣款金额 (美分)")
+    platform_fee_cents: int = Field(default=0, description="平台抽佣 (美分)")
+    provider_payout_cents: int = Field(default=0, description="供给者实得 (美分)")
+    status: str = Field(default="matched", description="状态: pending_payment, matched, live_start, live_end, pending_settlement, paid, disputed, canceled, timeout")
+    payment_status: str = Field(default="unpaid", description="支付状态: unpaid, pending_payment, pending_auth, authorized, captured, partially_captured, canceled, refunded, failed")
+    transfer_status: str = Field(default="none", description="打款状态: none, pending, transferred, held, reversed, failed")
+    stripe_payment_intent_id: Optional[str] = Field(default=None, index=True, description="Stripe PaymentIntent ID")
+    stripe_charge_id: Optional[str] = Field(default=None, description="Stripe Charge ID")
+    stripe_transfer_id: Optional[str] = Field(default=None, description="Stripe Transfer ID")
+    live_session_started_at: Optional[datetime] = Field(default=None, description="当前双人同框通话开始时间")
+    live_duration_seconds: int = Field(default=0, description="累计双人同框有效通话秒数")
+    settlement_due_at: Optional[datetime] = Field(default=None, description="24小时冷静期自动结算时间")
+    dispute_reason: Optional[str] = Field(default=None, description="申诉止付原因")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class PaymentLog(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True, sa_type=BigInteger)
+    order_id: Optional[int] = Field(default=None, sa_type=BigInteger, index=True)
+    user_id: Optional[str] = Field(default=None, index=True)
+    action: str = Field(..., description="资金操作类型: authorize, capture, partial_capture, cancel_auth, transfer, refund, dispute, webhook")
+    amount_cents: int = Field(default=0)
+    currency: str = Field(default="usd")
+    stripe_object_id: Optional[str] = Field(default=None)
+    idempotency_key: Optional[str] = Field(default=None)
+    status: str = Field(default="succeeded")
+    detail: Optional[str] = Field(default=None)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 class TaskLog(SQLModel, table=True):
@@ -227,6 +281,7 @@ class UserProfilePublic(SQLModel):
 class SetupIntentResponse(SQLModel):
     client_secret: str
     customer_id: str
+    ephemeral_key: str
 
 class ConnectAccountLinkResponse(SQLModel):
     url: str
@@ -234,12 +289,33 @@ class ConnectAccountLinkResponse(SQLModel):
 
 class StripeStatusResponse(SQLModel):
     has_customer_id: bool
+    has_payment_method: bool = False
+    card_brand: Optional[str] = None
+    card_last4: Optional[str] = None
     has_connect_account: bool
     stripe_connect_onboarded: bool
     stripe_customer_id: Optional[str] = None
     stripe_connect_id: Optional[str] = None
 
+class PaymentMethodSyncRequest(SQLModel):
+    payment_method_id: Optional[str] = None
 
+class DisputeRequest(SQLModel):
+    reason: str = Field(..., min_length=2, description="申诉止付原因")
+
+class AdminResolveRequest(SQLModel):
+    action: str = Field(..., description="裁决动作: release, partial_capture, full_payout")
+    capture_amount_cents: Optional[int] = Field(default=None, description="部分扣款金额 (美分)")
+    note: Optional[str] = None
+
+class CancelPreviewResponse(SQLModel):
+    can_cancel: bool
+    is_consumer: bool
+    penalty_cents: int
+    penalty_amount: float
+    currency: str = "usd"
+    rule_code: str
+    message: str
 
 class OrderWithDetails(SQLModel):
     id: int
@@ -248,7 +324,17 @@ class OrderWithDetails(SQLModel):
     task_id: Optional[int] = None
     supply_id: Optional[int] = None
     amount: float
+    currency: str = "usd"
+    amount_cents: int = 0
+    captured_amount_cents: int = 0
+    platform_fee_cents: int = 0
+    provider_payout_cents: int = 0
     status: str
+    payment_status: str = "unpaid"
+    transfer_status: str = "none"
+    live_duration_seconds: int = 0
+    settlement_due_at: Optional[datetime] = None
+    dispute_reason: Optional[str] = None
     created_at: datetime
     start_time: Optional[datetime] = None
 
@@ -289,9 +375,583 @@ async def get_current_user(token: str = Depends(oauth2_scheme), session: Session
         raise credentials_exception
     return user
 
+def _log_payment_event(
+    session: Session,
+    action: str,
+    status_str: str = "succeeded",
+    order_id: Optional[int] = None,
+    user_id: Optional[str] = None,
+    amount_cents: int = 0,
+    currency: str = ps.STRIPE_CURRENCY,
+    stripe_object_id: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    detail: Optional[str] = None,
+) -> None:
+    session.add(PaymentLog(
+        order_id=order_id,
+        user_id=user_id,
+        action=action,
+        amount_cents=amount_cents,
+        currency=currency,
+        stripe_object_id=stripe_object_id,
+        idempotency_key=idempotency_key,
+        status=status_str,
+        detail=detail,
+    ))
+
+
+def _refresh_connect_onboarded_if_needed(user: User, session: Session) -> bool:
+    if user.stripe_connect_onboarded:
+        return True
+    if not user.stripe_connect_id:
+        return False
+    if not ps.IS_STRIPE_CONFIGURED:
+        return user.stripe_connect_onboarded
+    if ps.is_connect_account_onboarded_v2(user.stripe_connect_id):
+        user.stripe_connect_onboarded = True
+        session.add(user)
+        session.commit()
+    return user.stripe_connect_onboarded
+
+
+def _ensure_user_has_payment_method(user: User, session: Session) -> bool:
+    if user.default_payment_method_id:
+        return True
+    if user.stripe_customer_id:
+        try:
+            synced = ps.sync_user_default_payment_method(user, session)
+            return bool(synced.get("has_payment_method"))
+        except Exception as e:
+            print(f"Notice syncing default payment method: {e}")
+    return False
+
+
+def _get_order_time_window(order: Order, session: Session):
+    if order.task_id:
+        task = session.get(Task, order.task_id)
+        if task:
+            return task.valid_from, task.valid_to
+    if order.supply_id:
+        supply = session.get(Supply, order.supply_id)
+        if supply:
+            return supply.valid_from, supply.valid_to
+    return None, None
+
+
+def _get_order_amount_cents(order: Order) -> int:
+    if order.amount_cents and order.amount_cents > 0:
+        return order.amount_cents
+    return ps.dollars_to_cents(order.amount)
+
+
+def _transfer_to_provider_for_order(
+    session: Session,
+    order: Order,
+    captured_cents: int,
+    charge_id: Optional[str],
+    idempotency_prefix: str,
+    reason: str,
+    operator_id: str,
+) -> None:
+    fee_cents, payout_cents = ps.calculate_fee_and_payout(captured_cents)
+    order.captured_amount_cents = captured_cents
+    order.platform_fee_cents = fee_cents
+    order.provider_payout_cents = payout_cents
+    if charge_id:
+        order.stripe_charge_id = charge_id
+
+    if payout_cents <= 0:
+        order.transfer_status = "none"
+        return
+
+    provider = session.get(User, order.provider_id)
+    if not provider or not provider.stripe_connect_id:
+        order.transfer_status = "pending"
+        _log_payment_event(
+            session,
+            action="transfer",
+            status_str="pending",
+            order_id=order.id,
+            user_id=order.provider_id,
+            amount_cents=payout_cents,
+            currency=order.currency,
+            detail=f"Provider missing connect account ({reason})",
+        )
+        return
+
+    _refresh_connect_onboarded_if_needed(provider, session)
+    if not provider.stripe_connect_onboarded:
+        order.transfer_status = "pending"
+        _log_payment_event(
+            session,
+            action="transfer",
+            status_str="pending",
+            order_id=order.id,
+            user_id=order.provider_id,
+            amount_cents=payout_cents,
+            currency=order.currency,
+            detail=f"Provider connect onboarding incomplete ({reason})",
+        )
+        return
+
+    idem_key = f"{idempotency_prefix}_transfer_order_{order.id}"
+    try:
+        transfer = ps.create_provider_transfer(
+            order_id=order.id or 0,
+            amount_cents=payout_cents,
+            currency=order.currency,
+            destination_connect_id=provider.stripe_connect_id,
+            source_transaction=charge_id,
+            metadata={
+                "order_id": str(order.id),
+                "reason": reason,
+                "operator_id": operator_id,
+            },
+            idempotency_key=idem_key,
+        )
+        order.stripe_transfer_id = transfer.get("id")
+        order.transfer_status = "transferred"
+        _log_payment_event(
+            session,
+            action="transfer",
+            status_str="succeeded",
+            order_id=order.id,
+            user_id=order.provider_id,
+            amount_cents=payout_cents,
+            currency=order.currency,
+            stripe_object_id=order.stripe_transfer_id,
+            idempotency_key=idem_key,
+            detail=f"{reason} (platform_fee_cents={fee_cents})",
+        )
+    except Exception as e:
+        order.transfer_status = "failed"
+        _log_payment_event(
+            session,
+            action="transfer",
+            status_str="failed",
+            order_id=order.id,
+            user_id=order.provider_id,
+            amount_cents=payout_cents,
+            currency=order.currency,
+            idempotency_key=idem_key,
+            detail=f"{reason}: {str(e)}",
+        )
+
+
+def _settle_order_capture_and_transfer(
+    session: Session,
+    order: Order,
+    operator_id: str,
+    reason: str = "settlement",
+    capture_amount_cents: Optional[int] = None,
+) -> None:
+    """执行 Capture（全额或部分）+ 扣除 5% 平台抽佣后向供给者 Transfer"""
+    target_cents = capture_amount_cents if capture_amount_cents is not None else _get_order_amount_cents(order)
+    prev_status = order.status
+    charge_id = order.stripe_charge_id
+    actual_captured = order.captured_amount_cents
+
+    if target_cents > 0 and order.stripe_payment_intent_id and order.payment_status == "authorized":
+        idem_key = f"{reason}_capture_order_{order.id}"
+        res = ps.capture_payment_intent(
+            payment_intent_id=order.stripe_payment_intent_id,
+            amount_to_capture=target_cents if capture_amount_cents is not None else None,
+            idempotency_key=idem_key,
+        )
+        charge_id = res.get("latest_charge") or charge_id
+        actual_captured = int(res.get("amount_received") or target_cents)
+        order.payment_status = "partially_captured" if (capture_amount_cents is not None and actual_captured < _get_order_amount_cents(order)) else "captured"
+        _log_payment_event(
+            session,
+            action="partial_capture" if order.payment_status == "partially_captured" else "capture",
+            status_str="succeeded",
+            order_id=order.id,
+            user_id=operator_id,
+            amount_cents=actual_captured,
+            currency=order.currency,
+            stripe_object_id=order.stripe_payment_intent_id,
+            idempotency_key=idem_key,
+            detail=reason,
+        )
+    elif order.payment_status == "pending_auth" and target_cents > 0:
+        consumer = session.get(User, order.consumer_id)
+        if consumer and consumer.stripe_customer_id and consumer.default_payment_method_id:
+            idem_key = f"{reason}_charge_order_{order.id}"
+            res = ps.charge_off_session_immediate(
+                order_id=order.id or 0,
+                amount_cents=target_cents,
+                currency=order.currency,
+                customer_id=consumer.stripe_customer_id,
+                payment_method_id=consumer.default_payment_method_id,
+                metadata={"order_id": str(order.id), "reason": reason},
+                idempotency_key=idem_key,
+            )
+            order.stripe_payment_intent_id = res.get("id")
+            charge_id = res.get("latest_charge")
+            actual_captured = int(res.get("amount_received") or target_cents)
+            order.payment_status = "captured"
+            _log_payment_event(
+                session,
+                action="capture",
+                status_str="succeeded",
+                order_id=order.id,
+                user_id=operator_id,
+                amount_cents=actual_captured,
+                currency=order.currency,
+                stripe_object_id=order.stripe_payment_intent_id,
+                idempotency_key=idem_key,
+                detail=f"{reason} (from pending_auth)",
+            )
+    elif order.payment_status in ["captured", "partially_captured"]:
+        actual_captured = order.captured_amount_cents or target_cents
+
+    if actual_captured > 0 and order.transfer_status != "transferred":
+        _transfer_to_provider_for_order(
+            session=session,
+            order=order,
+            captured_cents=actual_captured,
+            charge_id=charge_id,
+            idempotency_prefix=reason,
+            reason=reason,
+            operator_id=operator_id,
+        )
+
+    order.status = "paid"
+    order.settlement_due_at = None
+    session.add(order)
+    session.add(OrderLog(
+        order_id=order.id,
+        operator_id=operator_id,
+        action=reason,
+        previous_status=prev_status,
+        new_status="paid",
+    ))
+
+
+def _release_order_authorization(
+    session: Session,
+    order: Order,
+    operator_id: str,
+    reason: str,
+) -> None:
+    """全额取消预授权释放冻结 (零手续费)"""
+    if order.stripe_payment_intent_id and order.payment_status in ["authorized", "pending_payment"]:
+        idem_key = f"{reason}_cancel_pi_order_{order.id}"
+        try:
+            ps.cancel_payment_intent(order.stripe_payment_intent_id, idempotency_key=idem_key)
+            _log_payment_event(
+                session,
+                action="cancel_auth",
+                status_str="succeeded",
+                order_id=order.id,
+                user_id=operator_id,
+                amount_cents=_get_order_amount_cents(order),
+                currency=order.currency,
+                stripe_object_id=order.stripe_payment_intent_id,
+                idempotency_key=idem_key,
+                detail=reason,
+            )
+        except Exception as e:
+            _log_payment_event(
+                session,
+                action="cancel_auth",
+                status_str="failed",
+                order_id=order.id,
+                user_id=operator_id,
+                amount_cents=_get_order_amount_cents(order),
+                currency=order.currency,
+                stripe_object_id=order.stripe_payment_intent_id,
+                idempotency_key=idem_key,
+                detail=f"{reason}: {str(e)}",
+            )
+    order.payment_status = "canceled"
+    order.transfer_status = "none"
+
+
+def _apply_order_cancel_payment(
+    session: Session,
+    order: Order,
+    operator_id: str,
+) -> dict:
+    """
+    订单取消资金处理:
+    - 供给者取消: 不扣消费者费用，全额释放预授权，记录供给者爽约日志
+    - 消费者取消: 正常扣 $0.50，临开播 <= 30 分钟 (且超过 2 分钟防误触) 扣 30% (最低 $0.50)，赔付给供给者 (扣平台抽佣 5%)
+    """
+    is_consumer = operator_id == order.consumer_id
+    if not is_consumer:
+        _release_order_authorization(session, order, operator_id=operator_id, reason="provider_cancel")
+        session.add(OrderLog(
+            order_id=order.id,
+            operator_id=operator_id,
+            action="provider_cancel_no_show",
+            previous_status=order.status,
+            new_status="canceled",
+        ))
+        return {"penalty_cents": 0, "rule_code": "provider_cancel_free_to_consumer"}
+
+    start_time, _ = _get_order_time_window(order, session)
+    amount_cents = _get_order_amount_cents(order)
+    penalty_cents, rule_code = ps.calculate_consumer_cancel_penalty_cents(
+        amount_cents=amount_cents,
+        order_created_at=order.created_at,
+        start_time=start_time,
+    )
+
+    if penalty_cents <= 0:
+        _release_order_authorization(session, order, operator_id=operator_id, reason="consumer_cancel_zero")
+        return {"penalty_cents": 0, "rule_code": rule_code}
+
+    charge_id = None
+    actual_captured = 0
+
+    if order.stripe_payment_intent_id and order.payment_status == "authorized":
+        idem_key = f"cancel_penalty_capture_order_{order.id}"
+        res = ps.capture_payment_intent(
+            payment_intent_id=order.stripe_payment_intent_id,
+            amount_to_capture=penalty_cents,
+            idempotency_key=idem_key,
+        )
+        charge_id = res.get("latest_charge")
+        actual_captured = int(res.get("amount_received") or penalty_cents)
+        order.payment_status = "partially_captured" if actual_captured < amount_cents else "captured"
+        _log_payment_event(
+            session,
+            action="partial_capture",
+            status_str="succeeded",
+            order_id=order.id,
+            user_id=operator_id,
+            amount_cents=actual_captured,
+            currency=order.currency,
+            stripe_object_id=order.stripe_payment_intent_id,
+            idempotency_key=idem_key,
+            detail=f"consumer_cancel:{rule_code}",
+        )
+    elif order.payment_status == "pending_auth":
+        consumer = session.get(User, order.consumer_id)
+        if consumer and consumer.stripe_customer_id and consumer.default_payment_method_id:
+            idem_key = f"cancel_penalty_offsession_order_{order.id}"
+            try:
+                res = ps.charge_off_session_immediate(
+                    order_id=order.id or 0,
+                    amount_cents=penalty_cents,
+                    currency=order.currency,
+                    customer_id=consumer.stripe_customer_id,
+                    payment_method_id=consumer.default_payment_method_id,
+                    metadata={"order_id": str(order.id), "reason": f"cancel_penalty:{rule_code}"},
+                    idempotency_key=idem_key,
+                )
+                order.stripe_payment_intent_id = res.get("id")
+                charge_id = res.get("latest_charge")
+                actual_captured = int(res.get("amount_received") or penalty_cents)
+                order.payment_status = "partially_captured" if actual_captured < amount_cents else "captured"
+                _log_payment_event(
+                    session,
+                    action="partial_capture",
+                    status_str="succeeded",
+                    order_id=order.id,
+                    user_id=operator_id,
+                    amount_cents=actual_captured,
+                    currency=order.currency,
+                    stripe_object_id=order.stripe_payment_intent_id,
+                    idempotency_key=idem_key,
+                    detail=f"consumer_cancel_deferred:{rule_code}",
+                )
+            except Exception as e:
+                order.payment_status = "failed"
+                _log_payment_event(
+                    session,
+                    action="partial_capture",
+                    status_str="failed",
+                    order_id=order.id,
+                    user_id=operator_id,
+                    amount_cents=penalty_cents,
+                    currency=order.currency,
+                    idempotency_key=idem_key,
+                    detail=f"consumer_cancel_deferred_failed: {str(e)}",
+                )
+        else:
+            order.payment_status = "canceled"
+    else:
+        _release_order_authorization(session, order, operator_id=operator_id, reason="consumer_cancel_unauth")
+
+    if actual_captured > 0:
+        _transfer_to_provider_for_order(
+            session=session,
+            order=order,
+            captured_cents=actual_captured,
+            charge_id=charge_id,
+            idempotency_prefix="cancel_penalty",
+            reason=f"cancel_penalty:{rule_code}",
+            operator_id=operator_id,
+        )
+
+    return {"penalty_cents": actual_captured, "rule_code": rule_code}
+
+
+def run_payment_housekeeping() -> None:
+    """
+    后台定时巡检任务 (每 60 秒执行一次):
+    1. 清理超时的 pending_payment 锁单 (> 5 分钟)，释放 Supply 回池子
+    2. 远期单 (pending_auth) 在开播前 24 小时自动发起 off_session 预授权
+    3. 过期未达标订单 (matched / live_end 且过 valid_to) 自动 timeout 并释放预授权
+    4. 24 小时冷静期到期的 pending_settlement 订单自动 Capture + Transfer -> paid
+    """
+    now = datetime.utcnow()
+    with Session(engine) as session:
+        # 1. 清理超过 5 分钟未完成 PaymentSheet 授权的锁单
+        stale_cutoff = now - timedelta(minutes=ps.PENDING_BOOKING_TIMEOUT_MINUTES)
+        stale_orders = session.exec(
+            select(Order).where(
+                Order.status == "pending_payment",
+                Order.created_at < stale_cutoff,
+            )
+        ).all()
+        for ord_item in stale_orders:
+            _release_order_authorization(session, ord_item, operator_id="system", reason="pending_payment_timeout")
+            ord_item.status = "canceled"
+            session.add(ord_item)
+            if ord_item.supply_id:
+                sup = session.get(Supply, ord_item.supply_id)
+                if sup and sup.status == "pending_payment":
+                    sup.status = "created"
+                    session.add(sup)
+            session.add(OrderLog(order_id=ord_item.id, operator_id="system", action="pending_payment_timeout", previous_status="pending_payment", new_status="canceled"))
+        if stale_orders:
+            session.commit()
+
+        # 2. 远期预约单 (pending_auth) 开播前 24 小时自动预授权
+        pending_auth_orders = session.exec(
+            select(Order).where(
+                Order.status == "matched",
+                Order.payment_status == "pending_auth",
+            )
+        ).all()
+        for ord_item in pending_auth_orders:
+            start_time, _ = _get_order_time_window(ord_item, session)
+            if start_time and (start_time - now) <= timedelta(hours=ps.DEFERRED_AUTH_HOURS_BEFORE):
+                consumer = session.get(User, ord_item.consumer_id)
+                amount_cents = _get_order_amount_cents(ord_item)
+                if consumer and consumer.stripe_customer_id and consumer.default_payment_method_id:
+                    idem_key = f"deferred_auth_order_{ord_item.id}"
+                    try:
+                        pi = ps.create_off_session_hold(
+                            order_id=ord_item.id or 0,
+                            amount_cents=amount_cents,
+                            currency=ord_item.currency,
+                            customer_id=consumer.stripe_customer_id,
+                            payment_method_id=consumer.default_payment_method_id,
+                            metadata={"order_id": str(ord_item.id), "deferred_auth": "true"},
+                            idempotency_key=idem_key,
+                        )
+                        if pi.get("status") == "requires_capture":
+                            ord_item.stripe_payment_intent_id = pi["id"]
+                            ord_item.payment_status = "authorized"
+                            session.add(ord_item)
+                            _log_payment_event(
+                                session,
+                                action="authorize",
+                                status_str="succeeded",
+                                order_id=ord_item.id,
+                                user_id=consumer.id,
+                                amount_cents=amount_cents,
+                                currency=ord_item.currency,
+                                stripe_object_id=pi["id"],
+                                idempotency_key=idem_key,
+                                detail="deferred_auth_24h",
+                            )
+                        else:
+                            raise RuntimeError(f"Unexpected PaymentIntent status: {pi.get('status')}")
+                    except Exception as e:
+                        ord_item.payment_status = "failed"
+                        ord_item.status = "canceled"
+                        session.add(ord_item)
+                        if ord_item.task_id:
+                            t = session.get(Task, ord_item.task_id)
+                            if t and t.status == "matched":
+                                t.status = "canceled"
+                                session.add(t)
+                        if ord_item.supply_id:
+                            s = session.get(Supply, ord_item.supply_id)
+                            if s and s.status == "matched":
+                                s.status = "created"
+                                session.add(s)
+                        session.add(OrderLog(order_id=ord_item.id, operator_id="system", action="deferred_auth_failed", previous_status="matched", new_status="canceled"))
+                        _log_payment_event(
+                            session,
+                            action="authorize",
+                            status_str="failed",
+                            order_id=ord_item.id,
+                            user_id=ord_item.consumer_id,
+                            amount_cents=amount_cents,
+                            currency=ord_item.currency,
+                            idempotency_key=idem_key,
+                            detail=f"deferred_auth_failed: {str(e)}",
+                        )
+        if pending_auth_orders:
+            session.commit()
+
+        # 3. 过期未开播或未达最低通话时长的订单自动 timeout 并释放冻结
+        candidate_timeouts = session.exec(
+            select(Order).where(col(Order.status).in_(["matched", "live_end"]))
+        ).all()
+        timeout_changed = False
+        for ord_item in candidate_timeouts:
+            _, valid_to = _get_order_time_window(ord_item, session)
+            if valid_to and valid_to < now:
+                prev = ord_item.status
+                _release_order_authorization(session, ord_item, operator_id="system", reason="order_timeout")
+                ord_item.status = "timeout"
+                session.add(ord_item)
+                session.add(OrderLog(order_id=ord_item.id, operator_id="system", action="timeout", previous_status=prev, new_status="timeout"))
+                timeout_changed = True
+        if timeout_changed:
+            session.commit()
+
+        # 4. 24 小时冷静期到期的订单自动 Capture + Transfer -> paid
+        due_orders = session.exec(
+            select(Order).where(
+                Order.status == "pending_settlement",
+                col(Order.settlement_due_at).is_not(None),
+                col(Order.settlement_due_at) <= now,
+            )
+        ).all()
+        for ord_item in due_orders:
+            try:
+                _settle_order_capture_and_transfer(
+                    session=session,
+                    order=ord_item,
+                    operator_id="system_auto_settle",
+                    reason="auto_settle_24h",
+                )
+                session.commit()
+            except Exception as e:
+                session.rollback()
+                print(f"[Housekeeping] Auto-settle failed for order {ord_item.id}: {e}")
+
+
+async def _housekeeping_loop():
+    while True:
+        try:
+            await asyncio.to_thread(run_payment_housekeeping)
+        except Exception as e:
+            print(f"[Housekeeping] Error in background loop: {e}")
+        await asyncio.sleep(60)
+
+
 @app.on_event("startup")
-def on_startup():
+async def on_startup():
+    global _housekeeping_task
     create_db_and_tables()
+    _housekeeping_task = asyncio.create_task(_housekeeping_loop())
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    global _housekeeping_task
+    if _housekeeping_task:
+        _housekeeping_task.cancel()
+        _housekeeping_task = None
 
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """计算两点间的哈弗辛距离 (km)"""
@@ -386,6 +1046,9 @@ async def create_entry(
         
         item["cover_image_url"] = cover_image_url
 
+    # 移除客户端传入的临时 ID，统一由数据库自增分配
+    item.pop("id", None)
+
     # 强制使用当前登录用户的 ID，防止伪造
     item["user_id"] = current_user.id
 
@@ -393,6 +1056,19 @@ async def create_entry(
     item["status"] = "created"
 
     if is_consumer:
+        # 消费者发布需求前必须已绑定有效支付卡 (方案 2A)
+        if not _ensure_user_has_payment_method(current_user, session):
+            raise HTTPException(
+                status_code=402,
+                detail="PAYMENT_METHOD_REQUIRED: 发布需求前请先绑定支付卡",
+            )
+        try:
+            budget_val = float(item.get("budget", 0))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="无效的预算金额")
+        if ps.dollars_to_cents(budget_val) < ps.MIN_ORDER_AMOUNT_CENTS:
+            raise HTTPException(status_code=400, detail="需求预算最低为 $1.00 USD")
+
         try:
             task_item = Task.model_validate(item) 
             session.add(task_item)
@@ -404,6 +1080,19 @@ async def create_entry(
         except ValidationError as e: 
             raise HTTPException(status_code=400, detail=f"数据格式错误 (期望 Task): {e}")
     else:
+        # 供给者发布供给前必须先完成 Stripe Connect 收款认证
+        if not _refresh_connect_onboarded_if_needed(current_user, session):
+            raise HTTPException(
+                status_code=402,
+                detail="STRIPE_CONNECT_REQUIRED: 发布供给前请先完成 Stripe Connect 收款账户设置",
+            )
+        try:
+            price_val = float(item.get("price", 0))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="无效的服务价格")
+        if ps.dollars_to_cents(price_val) < ps.MIN_ORDER_AMOUNT_CENTS:
+            raise HTTPException(status_code=400, detail="服务价格最低为 $1.00 USD")
+
         try:
             supply_item = Supply.model_validate(item) 
             session.add(supply_item)
@@ -451,6 +1140,9 @@ async def cancel_entry(
                 is_publisher = True
         
         previous_order_status = order.status
+        # 先执行资金取消/违约金扣款与供给者赔付逻辑
+        penalty_result = _apply_order_cancel_payment(session, order, operator_id=current_user.id)
+
         # 1. 发布者取消 -> 逻辑同取消 Task/Supply (双向取消)
         if is_publisher:
             order.status = "canceled"
@@ -479,7 +1171,13 @@ async def cancel_entry(
                     session.add(SupplyLog(supply_id=item.id, operator_id=current_user.id, action="revert_by_order_cancel", previous_status=prev_item_status, new_status="created"))
         
         session.commit()
-        return {"status": "success", "message": "Order canceled"}
+        return {
+            "status": "success",
+            "message": "Order canceled",
+            "penalty_cents": penalty_result["penalty_cents"],
+            "penalty_amount": ps.cents_to_dollars(penalty_result["penalty_cents"]),
+            "rule_code": penalty_result["rule_code"],
+        }
 
     item = None
     if req.type == "task":
@@ -517,6 +1215,7 @@ async def cancel_entry(
         
         if order:
             prev_ord_status = order.status
+            _apply_order_cancel_payment(session, order, operator_id=current_user.id)
             order.status = "canceled"
             session.add(order)
             session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="cancel_by_item", previous_status=prev_ord_status, new_status="canceled"))
@@ -630,7 +1329,7 @@ async def get_task_history(
     statement = (
         select(Task, Order.status)
         # pyrefly: ignore [bad-argument-type]
-        .outerjoin(Order, (Order.task_id == Task.id) & (Order.status != "canceled"))
+        .outerjoin(Order, (col(Order.task_id) == col(Task.id)) & (~col(Order.status).in_(["canceled", "pending_payment"])))
         .where(Task.user_id == current_user.id)
         # pyrefly: ignore [missing-attribute]
         .order_by(Task.created_at.desc())
@@ -665,7 +1364,7 @@ async def get_supply_history(
     statement = (
         select(Supply, Order.status)
         # pyrefly: ignore [bad-argument-type]
-        .outerjoin(Order, (Order.supply_id == Supply.id) & (Order.status != "canceled"))
+        .outerjoin(Order, (col(Order.supply_id) == col(Supply.id)) & (~col(Order.status).in_(["canceled", "pending_payment"])))
         .where(Supply.user_id == current_user.id)
         # pyrefly: ignore [missing-attribute]
         .order_by(Supply.created_at.desc())
@@ -868,6 +1567,19 @@ async def register(
     session.refresh(db_user)
     return {"status": "success", "user_id": db_user.id, "username": db_user.username}
 
+@app.get("/users/me")
+async def get_me(current_user: User = Depends(get_current_user)):
+    """验证当前登录 Token 并返回基础用户信息"""
+    return {
+        "id": current_user.id,
+        "username": current_user.username,
+        "email": current_user.email,
+        "nickname": current_user.nickname,
+        "avatar": current_user.avatar,
+        "has_payment_method": bool(current_user.default_payment_method_id),
+        "stripe_connect_onboarded": current_user.stripe_connect_onboarded,
+    }
+
 @app.post("/users/me/avatar")
 async def update_avatar(
     file: UploadFile = File(...),
@@ -925,7 +1637,7 @@ async def get_user_profile(
         .where(
             (Order.consumer_id == user_id) | (Order.provider_id == user_id)
         )
-        .where(col(Order.status).in_(["matched", "live_start", "live_end", "paied"]))
+        .where(col(Order.status).in_(["matched", "live_start", "live_end", "pending_settlement", "paid", "paied"]))
     ).one()
 
     return UserProfilePublic(
@@ -941,6 +1653,47 @@ async def get_user_profile(
 # --- 订单系统路由 ---
 
 
+def _build_order_with_details(
+    order: Order,
+    consumer: User,
+    provider: User,
+    task: Optional[Task],
+    supply: Optional[Supply],
+) -> OrderWithDetails:
+    now = datetime.utcnow()
+    display_status = order.status
+    if display_status == "paied":
+        display_status = "paid"
+    if display_status == "matched":
+        if task and task.valid_to < now:
+            display_status = "timeout"
+        elif supply and supply.valid_to < now:
+            display_status = "timeout"
+
+    start_time = task.valid_from if task else (supply.valid_from if supply else None)
+    return OrderWithDetails(
+        id=order.id,
+        consumer=UserInfo(id=consumer.id, username=consumer.username, nickname=consumer.nickname, avatar=consumer.avatar),
+        provider=UserInfo(id=provider.id, username=provider.username, nickname=provider.nickname, avatar=provider.avatar),
+        task_id=order.task_id,
+        supply_id=order.supply_id,
+        amount=order.amount,
+        currency=order.currency or ps.STRIPE_CURRENCY,
+        amount_cents=_get_order_amount_cents(order),
+        captured_amount_cents=order.captured_amount_cents or 0,
+        platform_fee_cents=order.platform_fee_cents or 0,
+        provider_payout_cents=order.provider_payout_cents or 0,
+        status=display_status,
+        payment_status=order.payment_status or "unpaid",
+        transfer_status=order.transfer_status or "none",
+        live_duration_seconds=order.live_duration_seconds or 0,
+        settlement_due_at=order.settlement_due_at,
+        dispute_reason=order.dispute_reason,
+        created_at=order.created_at,
+        start_time=start_time,
+    )
+
+
 @app.post("/orders/task/{task_id}/accept")
 async def accept_task(
     task_id: int,
@@ -948,42 +1701,127 @@ async def accept_task(
     current_user: User = Depends(get_current_user)
 ):
     """
-    供给者接单: 供给者接受消费者的需求 (Task)
+    供给者接单 (方案 2A):
+    1. 对 Task 加行锁防并发抢单
+    2. 校验供给者已完成 Stripe Connect Onboarding
+    3. 5 天内开播: 后台使用买家已绑定默认卡发起 off_session 预授权冻结 (manual capture)
+       超过 5 天开播: 置为 pending_auth，开播前 24h 自动预授权
     """
-    task = session.get(Task, task_id)
+    # 1. 校验供给者收款认证
+    if not _refresh_connect_onboarded_if_needed(current_user, session):
+        raise HTTPException(
+            status_code=402,
+            detail="STRIPE_CONNECT_REQUIRED: 接单前请先完成 Stripe Connect 收款账户设置",
+        )
+
+    # 2. 行锁查询 Task，防止并发抢单
+    task = session.exec(
+        select(Task).where(Task.id == task_id).with_for_update()
+    ).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     if task.user_id == current_user.id:
         raise HTTPException(status_code=400, detail="Cannot accept your own task")
     if task.status != "created":
-        raise HTTPException(status_code=400, detail="Task is not created")
-
-    # 双重校验（Double Check）：
-    # 即使列表接口过滤了过期数据，用户可能在页面停留过久导致数据过期，或通过 API 直接调用，因此必须在写入前再次检查
+        raise HTTPException(status_code=400, detail="Task is not available")
     if task.valid_to < datetime.utcnow():
         raise HTTPException(status_code=400, detail="Task has expired")
 
-    # 创建订单
+    amount_cents = ps.dollars_to_cents(task.budget)
+    if amount_cents < ps.MIN_ORDER_AMOUNT_CENTS:
+        raise HTTPException(status_code=400, detail="Task budget must be at least $1.00 USD")
+
+    # 3. 校验买家已绑定可用支付卡
+    consumer = session.get(User, task.user_id)
+    if not consumer or not _ensure_user_has_payment_method(consumer, session):
+        raise HTTPException(
+            status_code=402,
+            detail="CONSUMER_NO_PAYMENT_METHOD: 需求发布方尚未绑定有效支付卡，暂时无法接单",
+        )
+
+    defer_auth = ps.should_defer_authorization(task.valid_from)
     order = Order(
         consumer_id=task.user_id,
         provider_id=current_user.id,
         task_id=task.id,
         amount=task.budget,
-        status="matched" # 接单即开始
+        currency=ps.STRIPE_CURRENCY,
+        amount_cents=amount_cents,
+        status="matched",
+        payment_status="pending_auth" if defer_auth else "unpaid",
     )
-    
-    # 更新任务状态
+    session.add(order)
+    session.flush()  # 预先获取 order.id 用于 Stripe 幂等键和 metadata
+
+    if not defer_auth:
+        idem_key = f"accept_auth_order_{order.id}"
+        try:
+            pi = ps.create_off_session_hold(
+                order_id=order.id or 0,
+                amount_cents=amount_cents,
+                currency=ps.STRIPE_CURRENCY,
+                customer_id=consumer.stripe_customer_id or "",
+                payment_method_id=consumer.default_payment_method_id or "",
+                metadata={
+                    "order_id": str(order.id),
+                    "task_id": str(task.id),
+                    "consumer_id": consumer.id,
+                    "provider_id": current_user.id,
+                },
+                idempotency_key=idem_key,
+            )
+            if pi.get("status") != "requires_capture":
+                raise RuntimeError(f"Payment requires action or unexpected status: {pi.get('status')}")
+            order.stripe_payment_intent_id = pi["id"]
+            order.payment_status = "authorized"
+            _log_payment_event(
+                session,
+                action="authorize",
+                status_str="succeeded",
+                order_id=order.id,
+                user_id=consumer.id,
+                amount_cents=amount_cents,
+                currency=ps.STRIPE_CURRENCY,
+                stripe_object_id=pi["id"],
+                idempotency_key=idem_key,
+                detail="task_accept_off_session",
+            )
+        except Exception as e:
+            session.rollback()
+            # 单独记录失败日志，不污染已回滚事务
+            _log_payment_event(
+                session,
+                action="authorize",
+                status_str="failed",
+                order_id=None,
+                user_id=consumer.id,
+                amount_cents=amount_cents,
+                currency=ps.STRIPE_CURRENCY,
+                idempotency_key=idem_key,
+                detail=f"task_{task.id}_accept_failed: {str(e)}",
+            )
+            session.commit()
+            raise HTTPException(
+                status_code=402,
+                detail=f"PAYMENT_AUTH_FAILED: 买家支付预授权失败（余额不足或银行需要验证），暂时无法接单 ({str(e)})",
+            )
+
     task.status = "matched"
-    
     session.add(order)
     session.add(task)
-    session.commit()
-    session.refresh(order)
-    
     session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status=None, new_status="matched"))
     session.add(TaskLog(task_id=task.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
     session.commit()
-    return {"status": "success", "order_id": order.id, "message": "Task accepted", "start_time": task.valid_from}
+    session.refresh(order)
+
+    return {
+        "status": "success",
+        "order_id": order.id,
+        "payment_status": order.payment_status,
+        "message": "Task accepted",
+        "start_time": task.valid_from,
+    }
+
 
 @app.post("/orders/supply/{supply_id}/book")
 async def book_supply(
@@ -992,43 +1830,289 @@ async def book_supply(
     current_user: User = Depends(get_current_user)
 ):
     """
-    消费者下单: 消费者预订供给者的服务 (Supply)
+    消费者预订供给:
+    - 对 Supply 加行锁防并发超卖
+    - 超过 5 天开播: 校验已绑卡后直接成单 (pending_auth，开播前 24h 自动预授权)
+    - 5 天内开播: 创建 5 分钟临时锁单 pending_payment，返回 PaymentIntent(manual) client_secret 给前端拉起 PaymentSheet 冻结
     """
-    supply = session.get(Supply, supply_id)
+    now = datetime.utcnow()
+    supply = session.exec(
+        select(Supply).where(Supply.id == supply_id).with_for_update()
+    ).first()
     if not supply:
         raise HTTPException(status_code=404, detail="Supply not found")
     if supply.user_id == current_user.id:
         raise HTTPException(status_code=400, detail="Cannot book your own supply")
-    
-    if supply.status != "created":
-        raise HTTPException(status_code=400, detail="Supply is not created")
 
-    # 双重校验（Double Check）：
-    # 防止并发情况下的过期接单（如用户在 09:59 加载页面，在 10:01 点击下单，而过期时间是 10:00）
-    if supply.valid_to < datetime.utcnow():
+    # 如果处于超过 5 分钟未支付的僵死锁单，自动释放
+    if supply.status == "pending_payment":
+        stale_cutoff = now - timedelta(minutes=ps.PENDING_BOOKING_TIMEOUT_MINUTES)
+        pending_ord = session.exec(
+            select(Order).where(
+                Order.supply_id == supply.id,
+                Order.status == "pending_payment",
+            )
+        ).first()
+        if pending_ord and (pending_ord.created_at < stale_cutoff or pending_ord.consumer_id == current_user.id):
+            _release_order_authorization(session, pending_ord, operator_id=current_user.id, reason="rebook_cleanup")
+            pending_ord.status = "canceled"
+            session.add(pending_ord)
+            supply.status = "created"
+            session.add(supply)
+            session.flush()
+
+    if supply.status != "created":
+        raise HTTPException(status_code=400, detail="Supply is not available")
+    if supply.valid_to < now:
         raise HTTPException(status_code=400, detail="Supply has expired")
 
-    # 创建订单
+    amount_cents = ps.dollars_to_cents(supply.price)
+    if amount_cents < ps.MIN_ORDER_AMOUNT_CENTS:
+        raise HTTPException(status_code=400, detail="Supply price must be at least $1.00 USD")
+
+    provider = session.get(User, supply.user_id)
+    if not provider or not _refresh_connect_onboarded_if_needed(provider, session):
+        raise HTTPException(
+            status_code=400,
+            detail="PROVIDER_NOT_ONBOARDED: 供给者尚未完成收款账户设置，暂时无法预订",
+        )
+
+    defer_auth = ps.should_defer_authorization(supply.valid_from, now=now)
+
+    if defer_auth:
+        if not _ensure_user_has_payment_method(current_user, session):
+            raise HTTPException(
+                status_code=402,
+                detail="PAYMENT_METHOD_REQUIRED: 预约 5 天后的服务需先绑定支付卡",
+            )
+        order = Order(
+            consumer_id=current_user.id,
+            provider_id=supply.user_id,
+            supply_id=supply.id,
+            amount=supply.price,
+            currency=ps.STRIPE_CURRENCY,
+            amount_cents=amount_cents,
+            status="matched",
+            payment_status="pending_auth",
+        )
+        supply.status = "matched"
+        session.add(order)
+        session.add(supply)
+        session.flush()
+        session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status=None, new_status="matched"))
+        session.add(SupplyLog(supply_id=supply.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
+        session.commit()
+        session.refresh(order)
+        return {
+            "status": "success",
+            "requires_payment_sheet": False,
+            "order_id": order.id,
+            "payment_status": order.payment_status,
+            "message": "Supply booked (deferred authorization)",
+            "start_time": supply.valid_from,
+        }
+
+    # 5 天内开播: 创建 pending_payment 锁单并返回 PaymentSheet 预授权参数
+    customer_id = ps.ensure_stripe_customer(current_user, session)
     order = Order(
         consumer_id=current_user.id,
         provider_id=supply.user_id,
         supply_id=supply.id,
         amount=supply.price,
-        status="matched" # 待确认或直接开始，这里假设创建即待服务
+        currency=ps.STRIPE_CURRENCY,
+        amount_cents=amount_cents,
+        status="pending_payment",
+        payment_status="pending_payment",
     )
-    
-    # 更新供给状态
-    supply.status = "matched"
+    supply.status = "pending_payment"
+    session.add(order)
     session.add(supply)
-    
+    session.flush()
+
+    idem_key = f"book_auth_order_{order.id}"
+    try:
+        intent_bundle = ps.create_on_session_hold_intent(
+            order_id=order.id or 0,
+            amount_cents=amount_cents,
+            currency=ps.STRIPE_CURRENCY,
+            customer_id=customer_id,
+            metadata={
+                "order_id": str(order.id),
+                "supply_id": str(supply.id),
+                "consumer_id": current_user.id,
+                "provider_id": supply.user_id,
+            },
+            idempotency_key=idem_key,
+        )
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=400, detail=f"创建预授权支付单失败: {str(e)}")
+
+    order.stripe_payment_intent_id = intent_bundle["payment_intent_id"]
     session.add(order)
     session.commit()
     session.refresh(order)
-    
-    session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status=None, new_status="matched"))
-    session.add(SupplyLog(supply_id=supply.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
+
+    return {
+        "status": "requires_payment",
+        "requires_payment_sheet": True,
+        "order_id": order.id,
+        "client_secret": intent_bundle["client_secret"],
+        "ephemeral_key": intent_bundle["ephemeral_key"],
+        "customer_id": intent_bundle["customer_id"],
+        "amount_cents": amount_cents,
+        "currency": ps.STRIPE_CURRENCY,
+        "start_time": supply.valid_from,
+    }
+
+
+@app.post("/orders/{order_id}/confirm-auth")
+async def confirm_booking_auth(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """前端完成 Supply 预订的 PaymentSheet 预授权后确认成单"""
+    order = session.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.consumer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Permission denied")
+    if order.status == "matched" and order.payment_status == "authorized":
+        return {"status": "success", "order_id": order.id, "order_status": order.status, "payment_status": order.payment_status}
+    if order.status != "pending_payment" or not order.stripe_payment_intent_id:
+        raise HTTPException(status_code=400, detail=f"Order cannot confirm auth in status: {order.status}")
+
+    pi_info = ps.retrieve_payment_intent_status(order.stripe_payment_intent_id)
+    if pi_info["status"] not in ["requires_capture", "succeeded"]:
+        raise HTTPException(status_code=400, detail=f"预授权尚未完成，当前状态: {pi_info['status']}")
+
+    order.status = "matched"
+    order.payment_status = "authorized" if pi_info["status"] == "requires_capture" else "captured"
+    if pi_info.get("latest_charge"):
+        order.stripe_charge_id = pi_info["latest_charge"]
+    session.add(order)
+
+    if order.supply_id:
+        supply = session.get(Supply, order.supply_id)
+        if supply and supply.status in ["pending_payment", "created"]:
+            supply.status = "matched"
+            session.add(supply)
+            session.add(SupplyLog(supply_id=supply.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
+
+    session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status="pending_payment", new_status="matched"))
+    _log_payment_event(
+        session,
+        action="authorize",
+        status_str="succeeded",
+        order_id=order.id,
+        user_id=current_user.id,
+        amount_cents=_get_order_amount_cents(order),
+        currency=order.currency,
+        stripe_object_id=order.stripe_payment_intent_id,
+        detail="supply_book_payment_sheet",
+    )
     session.commit()
-    return {"status": "success", "order_id": order.id, "message": "Supply booked", "start_time": supply.valid_from}
+
+    # 同步买家刚刚在 PaymentSheet 中保存的默认卡
+    try:
+        ps.sync_user_default_payment_method(current_user, session, payment_method_id=pi_info.get("payment_method"))
+    except Exception as e:
+        print(f"Notice syncing card after booking auth: {e}")
+
+    return {"status": "success", "order_id": order.id, "order_status": order.status, "payment_status": order.payment_status}
+
+
+@app.post("/orders/{order_id}/abort-booking")
+async def abort_booking(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """前端取消/关闭 PaymentSheet 时立即释放锁单，让供给回归池子"""
+    order = session.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.consumer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Permission denied")
+    if order.status != "pending_payment":
+        return {"status": "success", "message": "Order is not pending_payment"}
+
+    _release_order_authorization(session, order, operator_id=current_user.id, reason="booking_aborted")
+    order.status = "canceled"
+    session.add(order)
+    if order.supply_id:
+        supply = session.get(Supply, order.supply_id)
+        if supply and supply.status == "pending_payment":
+            supply.status = "created"
+            session.add(supply)
+    session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="abort_booking", previous_status="pending_payment", new_status="canceled"))
+    session.commit()
+    return {"status": "success", "message": "Booking aborted"}
+
+
+@app.get("/orders/{order_id}/cancel-preview", response_model=CancelPreviewResponse)
+async def get_cancel_preview(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """取消前预估违约金，用于客户端弹窗明确提示用户"""
+    order = session.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if current_user.id not in [order.consumer_id, order.provider_id]:
+        raise HTTPException(status_code=403, detail="Permission denied")
+
+    is_consumer = current_user.id == order.consumer_id
+    if order.status != "matched":
+        return CancelPreviewResponse(
+            can_cancel=False,
+            is_consumer=is_consumer,
+            penalty_cents=0,
+            penalty_amount=0.0,
+            currency=order.currency or ps.STRIPE_CURRENCY,
+            rule_code="not_cancelable",
+            message=f"当前订单状态 ({order.status}) 不支持取消",
+        )
+
+    if not is_consumer:
+        return CancelPreviewResponse(
+            can_cancel=True,
+            is_consumer=False,
+            penalty_cents=0,
+            penalty_amount=0.0,
+            currency=order.currency or ps.STRIPE_CURRENCY,
+            rule_code="provider_cancel_free_to_consumer",
+            message="作为供给者取消订单将全额释放消费者的冻结资金（不扣费），但会记录您的爽约记录。",
+        )
+
+    start_time, _ = _get_order_time_window(order, session)
+    amount_cents = _get_order_amount_cents(order)
+    penalty_cents, rule_code = ps.calculate_consumer_cancel_penalty_cents(
+        amount_cents=amount_cents,
+        order_created_at=order.created_at,
+        start_time=start_time,
+    )
+    penalty_amount = ps.cents_to_dollars(penalty_cents)
+
+    if rule_code == "late_cancel_30pct":
+        msg = f"距开播不足 30 分钟，此时取消将扣除 30% 违约金（${penalty_amount:.2f} USD）赔付给供给者，其余预授权额度自动释放。"
+    elif rule_code == "grace_normal_fee":
+        msg = f"成单 2 分钟内取消适用基础取消费（${penalty_amount:.2f} USD）赔付给供给者，其余预授权额度自动释放。"
+    else:
+        msg = f"取消已匹配订单将扣除 ${penalty_amount:.2f} USD 取消费赔付给供给者，其余预授权额度自动释放。"
+
+    return CancelPreviewResponse(
+        can_cancel=True,
+        is_consumer=True,
+        penalty_cents=penalty_cents,
+        penalty_amount=penalty_amount,
+        currency=order.currency or ps.STRIPE_CURRENCY,
+        rule_code=rule_code,
+        message=msg,
+    )
+
 
 @app.get("/orders", response_model=List[OrderWithDetails])
 async def get_orders(
@@ -1036,7 +2120,7 @@ async def get_orders(
     current_user: User = Depends(get_current_user)
 ):
     """
-    获取当前用户的订单列表 (作为消费者或供给者)，包含用户信息
+    获取当前用户的订单列表 (作为消费者或供给者)，包含用户与支付结算信息
     """
     Consumer = aliased(User)
     Provider = aliased(User)
@@ -1053,45 +2137,26 @@ async def get_orders(
     ).where(
         (Order.consumer_id == current_user.id) | 
         (Order.provider_id == current_user.id)
+    ).where(
+        Order.status != "pending_payment"
     )
     
     results = session.exec(statement).all()
     
-    now = datetime.utcnow()
-    orders_data = []
-    for order, consumer, provider, task, supply in results:
-        # 惰性计算 (Lazy Evaluation):
-        # 如果订单处于 created 状态，但关联的任务或供给已过期，则显示为 timeout
-        if order.status == "matched":
-            if task and task.valid_to < now:
-                order.status = "timeout"
-            elif supply and supply.valid_to < now:
-                order.status = "timeout"
+    orders_data = [
+        _build_order_with_details(order, consumer, provider, task, supply)
+        for order, consumer, provider, task, supply in results
+    ]
 
-        start_time = None
-        if task:
-            start_time = task.valid_from
-        elif supply:
-            start_time = supply.valid_from
-
-        orders_data.append(OrderWithDetails(
-            id=order.id,
-            consumer=UserInfo(id=consumer.id, username=consumer.username, nickname=consumer.nickname, avatar=consumer.avatar),
-            provider=UserInfo(id=provider.id, username=provider.username, nickname=provider.nickname, avatar=provider.avatar),
-            task_id=order.task_id,
-            supply_id=order.supply_id,
-            amount=order.amount,
-            status=order.status,
-            created_at=order.created_at,
-            start_time=start_time
-        ))
-
-    # 排序逻辑：
-    # 1. 优先显示 status="created" 的订单
-    # 2. 对于 "created" 订单，按 start_time 升序排列 (即将开始的在前)
-    # 3. 对于其他状态，按 created_at 降序排列 (最近创建的在前)
+    active_priority = {
+        "live_start": 0,
+        "matched": 1,
+        "pending_settlement": 2,
+        "disputed": 3,
+        "live_end": 4,
+    }
     orders_data.sort(key=lambda x: (
-        0 if x.status == "matched" else 1,
+        active_priority.get(x.status, 9),
         x.start_time if x.status == "matched" and x.start_time else datetime.max,
         -x.created_at.timestamp()
     ))
@@ -1132,26 +2197,150 @@ async def get_order_detail(
     if current_user.id not in [order.consumer_id, order.provider_id]:
         raise HTTPException(status_code=403, detail="Permission denied")
 
-    now = datetime.utcnow()
-    if order.status == "matched":
-        if task and task.valid_to < now:
-            order.status = "timeout"
-        elif supply and supply.valid_to < now:
-            order.status = "timeout"
+    return _build_order_with_details(order, consumer, provider, task, supply)
 
-    start_time = task.valid_from if task else (supply.valid_from if supply else None)
 
-    return OrderWithDetails(
-        id=order.id,
-        consumer=UserInfo(id=consumer.id, username=consumer.username, nickname=consumer.nickname, avatar=consumer.avatar),
-        provider=UserInfo(id=provider.id, username=provider.username, nickname=provider.nickname, avatar=provider.avatar),
-        task_id=order.task_id,
-        supply_id=order.supply_id,
-        amount=order.amount,
-        status=order.status,
-        created_at=order.created_at,
-        start_time=start_time
+@app.post("/orders/{order_id}/confirm")
+async def confirm_order_completion(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """消费者在通话结束后主动确认完成，立刻执行 Capture + Transfer (扣 5% 抽佣) -> paid"""
+    order = session.exec(
+        select(Order).where(Order.id == order_id).with_for_update()
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.consumer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="只有消费者可以确认服务完成")
+    if order.status == "paid":
+        return {"status": "success", "order_status": "paid", "message": "订单已完成结算"}
+    if order.status not in ["live_end", "pending_settlement"]:
+        raise HTTPException(status_code=400, detail=f"当前状态 ({order.status}) 不可确认结算")
+
+    try:
+        _settle_order_capture_and_transfer(
+            session=session,
+            order=order,
+            operator_id=current_user.id,
+            reason="consumer_confirm",
+        )
+        session.commit()
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=400, detail=f"结算失败: {str(e)}")
+
+    return {
+        "status": "success",
+        "order_status": order.status,
+        "payment_status": order.payment_status,
+        "transfer_status": order.transfer_status,
+        "captured_amount_cents": order.captured_amount_cents,
+        "platform_fee_cents": order.platform_fee_cents,
+        "provider_payout_cents": order.provider_payout_cents,
+    }
+
+
+@app.post("/orders/{order_id}/dispute")
+async def dispute_order(
+    order_id: int,
+    req: DisputeRequest,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """消费者在 24 小时冷静期内发起止付/申诉，暂停自动扣款与打款"""
+    order = session.exec(
+        select(Order).where(Order.id == order_id).with_for_update()
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.consumer_id != current_user.id:
+        raise HTTPException(status_code=403, detail="只有消费者可以发起止付申诉")
+    if order.status not in ["live_end", "pending_settlement"]:
+        raise HTTPException(status_code=400, detail=f"当前状态 ({order.status}) 无法发起申诉")
+
+    prev_status = order.status
+    order.status = "disputed"
+    order.transfer_status = "held"
+    order.settlement_due_at = None
+    order.dispute_reason = req.reason.strip()
+    session.add(order)
+    session.add(OrderLog(
+        order_id=order.id,
+        operator_id=current_user.id,
+        action="dispute",
+        previous_status=prev_status,
+        new_status="disputed",
+    ))
+    _log_payment_event(
+        session,
+        action="dispute",
+        status_str="pending",
+        order_id=order.id,
+        user_id=current_user.id,
+        amount_cents=_get_order_amount_cents(order),
+        currency=order.currency,
+        stripe_object_id=order.stripe_payment_intent_id,
+        detail=order.dispute_reason,
     )
+    session.commit()
+    return {"status": "success", "order_status": order.status, "message": "已申请止付，结算已暂停等待平台处理"}
+
+
+@app.post("/admin/orders/{order_id}/resolve")
+async def admin_resolve_dispute(
+    order_id: int,
+    req: AdminResolveRequest,
+    x_admin_key: Optional[str] = Header(default=None),
+    session: Session = Depends(get_session),
+):
+    """平台裁决争议订单: release (全额释放) / partial_capture (部分扣款并打给供给者) / full_payout (全额放款)"""
+    expected_key = os.getenv("ADMIN_API_KEY", "dev-admin-key")
+    if x_admin_key != expected_key:
+        raise HTTPException(status_code=403, detail="Invalid admin key")
+
+    order = session.exec(
+        select(Order).where(Order.id == order_id).with_for_update()
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.status != "disputed":
+        raise HTTPException(status_code=400, detail="Only disputed orders can be resolved")
+
+    if req.action == "release":
+        _release_order_authorization(session, order, operator_id="admin", reason="dispute_release")
+        order.status = "canceled"
+        session.add(order)
+        session.add(OrderLog(order_id=order.id, operator_id="admin", action="dispute_release", previous_status="disputed", new_status="canceled"))
+        session.commit()
+        return {"status": "success", "order_status": order.status, "payment_status": order.payment_status}
+
+    if req.action == "partial_capture":
+        amount_cents = _get_order_amount_cents(order)
+        if not req.capture_amount_cents or req.capture_amount_cents < ps.NORMAL_CANCEL_FEE_CENTS or req.capture_amount_cents > amount_cents:
+            raise HTTPException(status_code=400, detail=f"capture_amount_cents must be between {ps.NORMAL_CANCEL_FEE_CENTS} and {amount_cents}")
+        _settle_order_capture_and_transfer(
+            session=session,
+            order=order,
+            operator_id="admin",
+            reason="dispute_partial_payout",
+            capture_amount_cents=req.capture_amount_cents,
+        )
+        session.commit()
+        return {"status": "success", "order_status": order.status, "captured_amount_cents": order.captured_amount_cents}
+
+    if req.action == "full_payout":
+        _settle_order_capture_and_transfer(
+            session=session,
+            order=order,
+            operator_id="admin",
+            reason="dispute_full_payout",
+        )
+        session.commit()
+        return {"status": "success", "order_status": order.status, "captured_amount_cents": order.captured_amount_cents}
+
+    raise HTTPException(status_code=400, detail="Invalid action. Must be release, partial_capture, or full_payout")
 
 # --- Agora 通话路由 ---
 
@@ -1188,8 +2377,8 @@ async def get_rtc_token(
     if current_user.id not in [order.consumer_id, order.provider_id]:
         raise HTTPException(status_code=403, detail="Permission denied: Not a participant of this order")
         
-    # 2. 状态校验: 只有进行中的订单允许通话
-    allow_rtc = order.status in ["matched", "live_start", "live_end"]
+    # 2. 状态校验: 只有进行中或冷静期可重连的订单允许通话
+    allow_rtc = order.status in ["matched", "live_start", "live_end", "pending_settlement"]
 
     # 3. 生成 Token
     agora_uid = current_user.id
@@ -1234,8 +2423,8 @@ async def join_live_call(
     if current_user.id not in [order.consumer_id, order.provider_id]:
         raise HTTPException(status_code=403, detail="Permission denied")
         
-    # 允许在 live_end 状态下重新加入
-    if order.status not in ["matched", "live_start", "live_end"]:
+    # 允许在 live_end / pending_settlement 状态下重新加入
+    if order.status not in ["matched", "live_start", "live_end", "pending_settlement"]:
         raise HTTPException(status_code=400, detail=f"Cannot join call in current status: {order.status}")
 
     if order.status == "live_start":
@@ -1272,10 +2461,12 @@ async def join_live_call(
     other_is_in = latest_log_for_other and latest_log_for_other.action == "join_call"
 
 
-    # 3. 如果对方在，且当前状态是 matched 或 live_end，则将订单状态升级为 live_start
-    if other_is_in and order.status in ["matched", "live_end"]:
+    # 3. 如果对方在，则将订单状态升级为 live_start，并开始计时
+    if other_is_in and order.status in ["matched", "live_end", "pending_settlement"]:
         prev_status = order.status
         order.status = "live_start"
+        order.live_session_started_at = datetime.utcnow()
+        order.settlement_due_at = None
         session.add(order)
         
         # 记录状态变更日志
@@ -1298,7 +2489,7 @@ async def leave_live_call(
 ):
     """
     用户退出视频通话。
-    当任一用户退出时，将订单状态修改为 live_end，并记录日志。
+    累计双方同时在线秒数；若累计达到最低有效时长 (默认 30 秒)，进入 pending_settlement 并启动 24 小时冷静期倒计时；否则进入 live_end。
     """
     order = session.get(Order, order_id)
     if not order:
@@ -1306,6 +2497,8 @@ async def leave_live_call(
     
     if current_user.id not in [order.consumer_id, order.provider_id]:
         raise HTTPException(status_code=403, detail="Permission denied")
+
+    now = datetime.utcnow()
 
     # 记录该用户的退出动作
     session.add(OrderLog(
@@ -1316,23 +2509,38 @@ async def leave_live_call(
         new_status=order.status
     ))
 
-    # 只有在 live_start 状态下，有一方退出时，才正式结束通话
+    # 只有在 live_start 状态下，有一方退出时，累计时长并切换状态
     if order.status == "live_start":
         prev_status = order.status
-        order.status = "live_end"
+        if order.live_session_started_at:
+            elapsed = max(0, int((now - order.live_session_started_at).total_seconds()))
+            order.live_duration_seconds = (order.live_duration_seconds or 0) + elapsed
+            order.live_session_started_at = None
+
+        if (order.live_duration_seconds or 0) >= ps.MIN_LIVE_DURATION_SECONDS:
+            order.status = "pending_settlement"
+            order.settlement_due_at = now + timedelta(hours=ps.SETTLEMENT_COOLDOWN_HOURS)
+            action_name = "enter_pending_settlement"
+        else:
+            order.status = "live_end"
+            action_name = "live_end"
+
         session.add(order)
-        
-        # 记录状态变更日志
         session.add(OrderLog(
             order_id=order.id, 
             operator_id=current_user.id, 
-            action="live_end", 
+            action=action_name, 
             previous_status=prev_status, 
-            new_status="live_end"
+            new_status=order.status
         ))
 
     session.commit()
-    return {"status": "success", "order_status": order.status}
+    return {
+        "status": "success",
+        "order_status": order.status,
+        "live_duration_seconds": order.live_duration_seconds,
+        "settlement_due_at": order.settlement_due_at,
+    }
 
 @app.post("/messages/send")
 async def save_chat_message(
@@ -1457,71 +2665,84 @@ async def ack_read_message(
 
 # --- Stripe 支付 & 收款 (Connect Express) 路由 ---
 
-STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
-STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-
-# 只有当配置了真实有效的 Stripe Secret Key 时才启用真实的 SDK 调用
-IS_STRIPE_CONFIGURED = bool(
-    STRIPE_SECRET_KEY 
-    and not STRIPE_SECRET_KEY.startswith("YOUR_STRIPE") 
-    and "你的密钥" not in STRIPE_SECRET_KEY
-)
-
-if IS_STRIPE_CONFIGURED:
-    stripe.api_key = STRIPE_SECRET_KEY
-
 @app.post("/stripe/setup-intent", response_model=SetupIntentResponse)
 async def create_setup_intent(
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
     """
-    消费者绑卡接口：获取 Stripe SetupIntent client_secret
+    消费者绑卡接口：获取 Stripe SetupIntent client_secret + ephemeral_key + customer_id
     """
-    if not IS_STRIPE_CONFIGURED:
-        mock_customer_id = current_user.stripe_customer_id or f"cus_mock_{current_user.id[:8]}"
-        if not current_user.stripe_customer_id:
-            current_user.stripe_customer_id = mock_customer_id
-            session.add(current_user)
-            session.commit()
-        return SetupIntentResponse(
-            client_secret=f"seti_mock_secret_{uuid.uuid4().hex[:12]}",
-            customer_id=mock_customer_id
-        )
-
     try:
-        if not current_user.stripe_customer_id:
-            customer = stripe.Customer.create(
-                email=current_user.email,
-                name=current_user.nickname or current_user.username,
-                metadata={"user_id": current_user.id}
-            )
-            current_user.stripe_customer_id = customer.id
-            session.add(current_user)
-            session.commit()
-
-        setup_intent = stripe.SetupIntent.create(
-            customer=current_user.stripe_customer_id,
-            payment_method_types=["card"]
-        )
+        bundle = ps.create_setup_intent_bundle(current_user, session)
         return SetupIntentResponse(
-            client_secret=setup_intent.client_secret,
-            customer_id=current_user.stripe_customer_id
+            client_secret=bundle["client_secret"],
+            customer_id=bundle["customer_id"],
+            ephemeral_key=bundle["ephemeral_key"],
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Stripe SetupIntent error: {str(e)}")
 
+
+@app.post("/stripe/payment-methods/sync")
+async def sync_payment_methods(
+    req: Optional[PaymentMethodSyncRequest] = None,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    """前端 PaymentSheet 绑卡成功后，同步并保存默认付款卡摘要"""
+    try:
+        pm_id = req.payment_method_id if req else None
+        result = ps.sync_user_default_payment_method(current_user, session, payment_method_id=pm_id)
+        _log_payment_event(
+            session,
+            action="sync_pm",
+            status_str="succeeded" if result["has_payment_method"] else "skipped",
+            user_id=current_user.id,
+            stripe_object_id=result.get("payment_method_id"),
+            detail=f"{result.get('card_brand')} ****{result.get('card_last4')}",
+        )
+        session.commit()
+        return {"status": "success", **result}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Sync payment method error: {str(e)}")
+
+
+@app.get("/stripe/return", response_class=HTMLResponse)
+async def stripe_onboarding_return():
+    return """
+    <html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+    <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px 24px;">
+      <h2>收款账户信息已提交</h2>
+      <p style="color:#666;">请返回 Livearth App，状态将自动刷新。</p>
+      <a href="livearth://stripe-return" style="display:inline-block;margin-top:20px;padding:12px 24px;background:#ff9800;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold;">返回 Livearth App</a>
+    </body></html>
+    """
+
+
+@app.get("/stripe/refresh", response_class=HTMLResponse)
+async def stripe_onboarding_refresh():
+    return """
+    <html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+    <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px 24px;">
+      <h2>认证链接已过期</h2>
+      <p style="color:#666;">请返回 Livearth App 重新点击「设置收款账户」获取新链接。</p>
+      <a href="livearth://stripe-refresh" style="display:inline-block;margin-top:20px;padding:12px 24px;background:#ff9800;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold;">返回 Livearth App</a>
+    </body></html>
+    """
+
+
 @app.post("/stripe/connect/account-link", response_model=ConnectAccountLinkResponse)
 async def create_connect_account_link(
-    refresh_url: str = Query(default="https://livearth.app/stripe/refresh"),
-    return_url: str = Query(default="https://livearth.app/stripe/return"),
+    refresh_url: str = Query(default="http://127.0.0.1:8080/stripe/refresh"),
+    return_url: str = Query(default="http://127.0.0.1:8080/stripe/return"),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
     """
-    供给者收款绑卡接口：创建/获取 Stripe Connect Express Account 并生成 Onboarding Link
+    供给者收款绑卡接口 (Stripe Accounts v2)：创建/获取 Connect Express Recipient 账户并生成 Onboarding Link
     """
-    if not IS_STRIPE_CONFIGURED:
+    if not ps.IS_STRIPE_CONFIGURED:
         mock_account_id = current_user.stripe_connect_id or f"acct_mock_{current_user.id[:8]}"
         if not current_user.stripe_connect_id:
             current_user.stripe_connect_id = mock_account_id
@@ -1534,28 +2755,18 @@ async def create_connect_account_link(
 
     try:
         if not current_user.stripe_connect_id:
-            account = stripe.Account.create(
-                type="express",
-                country="US",
-                email=current_user.email,
-                capabilities={
-                    "card_payments": {"requested": True},
-                    "transfers": {"requested": True}
-                },
-                metadata={"user_id": current_user.id}
-            )
-            current_user.stripe_connect_id = account.id
+            account_id = ps.create_connect_account_v2(current_user)
+            current_user.stripe_connect_id = account_id
             session.add(current_user)
             session.commit()
 
-        account_link = stripe.AccountLink.create(
-            account=current_user.stripe_connect_id,
+        onboarding_url = ps.create_connect_onboarding_link_v2(
+            account_id=current_user.stripe_connect_id,
             refresh_url=refresh_url,
             return_url=return_url,
-            type="account_onboarding"
         )
         return ConnectAccountLinkResponse(
-            url=account_link.url,
+            url=onboarding_url,
             account_id=current_user.stripe_connect_id
         )
     except Exception as e:
@@ -1567,20 +2778,20 @@ async def get_stripe_status(
     session: Session = Depends(get_session)
 ):
     """
-    获取当前用户支付绑卡与收款账号状态
+    获取当前用户支付绑卡与收款账号状态 (带懒刷新同步)
     """
-    if current_user.stripe_connect_id and not current_user.stripe_connect_onboarded and IS_STRIPE_CONFIGURED:
+    _refresh_connect_onboarded_if_needed(current_user, session)
+    if current_user.stripe_customer_id and not current_user.default_payment_method_id:
         try:
-            account = stripe.Account.retrieve(current_user.stripe_connect_id)
-            if getattr(account, "details_submitted", False) or getattr(account, "payouts_enabled", False):
-                current_user.stripe_connect_onboarded = True
-                session.add(current_user)
-                session.commit()
+            ps.sync_user_default_payment_method(current_user, session)
         except Exception as e:
-            print(f"Notice fetching Stripe account status: {e}")
+            print(f"Notice syncing Stripe payment method in status check: {e}")
 
     return StripeStatusResponse(
         has_customer_id=bool(current_user.stripe_customer_id),
+        has_payment_method=bool(current_user.default_payment_method_id),
+        card_brand=current_user.card_brand,
+        card_last4=current_user.card_last4,
         has_connect_account=bool(current_user.stripe_connect_id),
         stripe_connect_onboarded=current_user.stripe_connect_onboarded,
         stripe_customer_id=current_user.stripe_customer_id,
@@ -1593,16 +2804,15 @@ async def stripe_webhook(
     session: Session = Depends(get_session)
 ):
     """
-    Stripe Webhook 回调路由
+    Stripe Webhook 回调路由 (签名校验 + 状态兜底同步)
     """
     payload = await request.body()
     sig_header = request.headers.get("Stripe-Signature", "")
 
     event = None
-    if STRIPE_WEBHOOK_SECRET and IS_STRIPE_CONFIGURED:
-
+    if ps.STRIPE_WEBHOOK_SECRET and ps.IS_STRIPE_CONFIGURED:
         try:
-            event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+            event = stripe.Webhook.construct_event(payload, sig_header, ps.STRIPE_WEBHOOK_SECRET)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Webhook Error: {str(e)}")
     else:
@@ -1611,28 +2821,115 @@ async def stripe_webhook(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid payload: {str(e)}")
 
-    event_type = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
-    event_data = event.get("data", {}).get("object", {}) if isinstance(event, dict) else getattr(getattr(event, "data", None), "object", None)
+    def _get_field(obj, key, default=None):
+        if obj is None:
+            return default
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    event_type = _get_field(event, "type")
+    event_data = _get_field(_get_field(event, "data"), "object")
 
     if event_type == "account.updated" and event_data:
-        account_id = event_data.get("id") if isinstance(event_data, dict) else getattr(event_data, "id", None)
-        details_submitted = event_data.get("details_submitted") if isinstance(event_data, dict) else getattr(event_data, "details_submitted", False)
+        account_id = _get_field(event_data, "id")
+        details_submitted = _get_field(event_data, "details_submitted", False)
+        payouts_enabled = _get_field(event_data, "payouts_enabled", False)
         if account_id:
             user = session.exec(select(User).where(User.stripe_connect_id == account_id)).first()
-            if user and details_submitted:
+            if user and (details_submitted or payouts_enabled):
                 user.stripe_connect_onboarded = True
                 session.add(user)
+                _log_payment_event(session, action="webhook", user_id=user.id, stripe_object_id=account_id, detail="account.updated:onboarded")
                 session.commit()
 
+    elif event_type == "setup_intent.succeeded" and event_data:
+        customer_id = _get_field(event_data, "customer")
+        pm_id = _get_field(event_data, "payment_method")
+        if customer_id:
+            user = session.exec(select(User).where(User.stripe_customer_id == customer_id)).first()
+            if user:
+                try:
+                    ps.sync_user_default_payment_method(user, session, payment_method_id=pm_id if isinstance(pm_id, str) else None)
+                    _log_payment_event(session, action="webhook", user_id=user.id, stripe_object_id=_get_field(event_data, "id"), detail="setup_intent.succeeded")
+                    session.commit()
+                except Exception as e:
+                    print(f"Webhook setup_intent sync notice: {e}")
+
+    elif event_type == "payment_intent.amount_capturable_updated" and event_data:
+        # 预授权冻结成功兜底 (防止客户端 PaymentSheet 完成后闪退未调 confirm-auth)
+        pi_id = _get_field(event_data, "id")
+        metadata = _get_field(event_data, "metadata") or {}
+        order_id = _get_field(metadata, "order_id")
+        order = session.get(Order, int(order_id)) if order_id else session.exec(select(Order).where(Order.stripe_payment_intent_id == pi_id)).first()
+        if order and order.status == "pending_payment":
+            order.status = "matched"
+            order.payment_status = "authorized"
+            order.stripe_payment_intent_id = pi_id
+            session.add(order)
+            if order.supply_id:
+                sup = session.get(Supply, order.supply_id)
+                if sup and sup.status in ["pending_payment", "created"]:
+                    sup.status = "matched"
+                    session.add(sup)
+            session.add(OrderLog(order_id=order.id, operator_id="stripe_webhook", action="webhook_auth_confirmed", previous_status="pending_payment", new_status="matched"))
+            _log_payment_event(session, action="webhook", order_id=order.id, stripe_object_id=pi_id, detail="payment_intent.amount_capturable_updated")
+            session.commit()
+
     elif event_type == "payment_intent.succeeded" and event_data:
-        metadata = event_data.get("metadata") if isinstance(event_data, dict) else getattr(event_data, "metadata", {})
-        order_id = metadata.get("order_id") if isinstance(metadata, dict) else getattr(metadata, "order_id", None)
-        if order_id:
-            order = session.get(Order, int(order_id))
-            if order:
-                order.status = "paied"
-                session.add(order)
-                session.commit()
+        pi_id = _get_field(event_data, "id")
+        metadata = _get_field(event_data, "metadata") or {}
+        order_id = _get_field(metadata, "order_id")
+        order = session.get(Order, int(order_id)) if order_id else session.exec(select(Order).where(Order.stripe_payment_intent_id == pi_id)).first()
+        if order:
+            latest_charge = _get_field(event_data, "latest_charge")
+            amount_received = _get_field(event_data, "amount_received") or 0
+            if isinstance(latest_charge, str):
+                order.stripe_charge_id = latest_charge
+            if amount_received:
+                order.captured_amount_cents = int(amount_received)
+            if order.status != "canceled":
+                order.status = "paid"
+                order.payment_status = "captured"
+            session.add(order)
+            _log_payment_event(session, action="webhook", order_id=order.id, amount_cents=int(amount_received), stripe_object_id=pi_id, detail="payment_intent.succeeded")
+            session.commit()
+
+    elif event_type == "payment_intent.canceled" and event_data:
+        pi_id = _get_field(event_data, "id")
+        order = session.exec(select(Order).where(Order.stripe_payment_intent_id == pi_id)).first()
+        if order:
+            order.payment_status = "canceled"
+            session.add(order)
+            _log_payment_event(session, action="webhook", order_id=order.id, stripe_object_id=pi_id, detail="payment_intent.canceled")
+            session.commit()
+
+    elif event_type == "payment_intent.payment_failed" and event_data:
+        pi_id = _get_field(event_data, "id")
+        order = session.exec(select(Order).where(Order.stripe_payment_intent_id == pi_id)).first()
+        if order:
+            order.payment_status = "failed"
+            session.add(order)
+            _log_payment_event(session, action="webhook", status_str="failed", order_id=order.id, stripe_object_id=pi_id, detail="payment_intent.payment_failed")
+            session.commit()
+
+    elif event_type == "charge.dispute.created" and event_data:
+        pi_id = _get_field(event_data, "payment_intent")
+        charge_id = _get_field(event_data, "charge")
+        order = None
+        if pi_id:
+            order = session.exec(select(Order).where(Order.stripe_payment_intent_id == pi_id)).first()
+        if not order and charge_id:
+            order = session.exec(select(Order).where(Order.stripe_charge_id == charge_id)).first()
+        if order:
+            prev_status = order.status
+            order.status = "disputed"
+            order.transfer_status = "held"
+            order.dispute_reason = f"stripe_chargeback:{_get_field(event_data, 'reason', 'unknown')}"
+            session.add(order)
+            session.add(OrderLog(order_id=order.id, operator_id="stripe_webhook", action="charge_dispute", previous_status=prev_status, new_status="disputed"))
+            _log_payment_event(session, action="webhook", status_str="pending", order_id=order.id, stripe_object_id=_get_field(event_data, "id"), detail=order.dispute_reason)
+            session.commit()
 
     return {"status": "success"}
 
