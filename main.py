@@ -4,7 +4,7 @@ from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
 from typing import List, Optional, Union
 from pydantic import ValidationError
 from sqlmodel import Field, Session, SQLModel, create_engine, select, Relationship, col
-from sqlalchemy import BigInteger, func, Index, text
+from sqlalchemy import BigInteger, func, Index, text, or_
 from sqlalchemy.orm import aliased
 import uvicorn
 import uuid
@@ -14,8 +14,9 @@ import json
 import os
 import asyncio
 import stripe
+import hashlib
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import auth_utils
 import payment_service as ps
 from storage_utils import gcs_service
@@ -50,11 +51,15 @@ def create_db_and_tables():
             "ALTER TABLE task ADD COLUMN IF NOT EXISTS address_text VARCHAR;",
             "ALTER TABLE task ADD COLUMN IF NOT EXISTS place_id VARCHAR;",
             "ALTER TABLE task ADD COLUMN IF NOT EXISTS formatted_address VARCHAR;",
-            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS address_text VARCHAR;",
-            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS place_id VARCHAR;",
-            "ALTER TABLE supply ADD COLUMN IF NOT EXISTS formatted_address VARCHAR;",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS category VARCHAR NOT NULL DEFAULT 'onsite';",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS duration_minutes INTEGER NOT NULL DEFAULT 30;",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS access_type VARCHAR NOT NULL DEFAULT 'meet_host';",
+            "ALTER TABLE task ADD COLUMN IF NOT EXISTS unit_note VARCHAR;",
             "CREATE INDEX IF NOT EXISTS ix_task_place_id ON task (place_id);",
-            "CREATE INDEX IF NOT EXISTS ix_supply_place_id ON supply (place_id);",
+            "CREATE INDEX IF NOT EXISTS ix_task_category ON task (category);",
+            "DROP TABLE IF EXISTS supplylog;",
+            "DROP TABLE IF EXISTS supply;",
+            'ALTER TABLE "order" DROP COLUMN IF EXISTS supply_id;',
             'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_customer_id VARCHAR;',
             'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_id VARCHAR;',
             'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS stripe_connect_onboarded BOOLEAN DEFAULT FALSE;',
@@ -105,36 +110,17 @@ class Task(SQLModel, table=True):
     address_text: Optional[str] = Field(default=None, description="人类可读地址描述")
     place_id: Optional[str] = Field(default=None, index=True, description="Google Place ID")
     formatted_address: Optional[str] = Field(default=None, description="格式化标准地址")
+    category: str = Field(default="onsite", index=True, description="验看品类: housing, vehicle, onsite")
+    duration_minutes: int = Field(default=30, description="预约验看时长(分钟): 30, 45, 60")
+    access_type: str = Field(default="meet_host", description="现场进入方式: meet_host, exterior")
+    unit_note: Optional[str] = Field(default=None, description="门牌号/车行展厅备注")
     budget: float = Field(..., description="预算")
     status: str = Field("created", description="状态: created, matched, live_start, live_end, paied, canceled, timeout")
     created_at: datetime = Field(...)
     valid_from: datetime = Field(...)
     valid_to: datetime = Field(...)
 
-class Supply(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True, sa_type=BigInteger)
-    user_id: str
-    title: str
-    description: str
-    cover_image_url: Optional[str] = Field(None, description="封面图片URL")
-    lat: float
-    lng: float
-    address_text: Optional[str] = Field(default=None, description="人类可读地址描述")
-    place_id: Optional[str] = Field(default=None, index=True, description="Google Place ID")
-    formatted_address: Optional[str] = Field(default=None, description="格式化标准地址")
-    rating: float
-    price: float = Field(default=0.0, description="价格")
-    status: str = Field(default="created", description="状态: created, matched, live_start, live_end, paied, canceled, timeout")
-    created_at: datetime
-    valid_from: datetime
-    valid_to: datetime
-
 class TaskRead(Task):
-    nickname: Optional[str] = None
-    avatar: Optional[str] = None
-    distance_km: Optional[float] = Field(default=None, description="距当前位置的距离(km)")
-
-class SupplyRead(Supply):
     nickname: Optional[str] = None
     avatar: Optional[str] = None
     distance_km: Optional[float] = Field(default=None, description="距当前位置的距离(km)")
@@ -170,7 +156,6 @@ class Order(SQLModel, table=True):
     consumer_id: str = Field(..., description="消费者ID", index=True)
     provider_id: str = Field(..., description="服务者ID", index=True)
     task_id: Optional[int] = Field(default=None, description="关联的需求ID", sa_type=BigInteger)
-    supply_id: Optional[int] = Field(default=None, description="关联的供给ID", sa_type=BigInteger)
     amount: float = Field(..., description="交易金额 (USD)")
     currency: str = Field(default="usd", description="币种")
     amount_cents: int = Field(default=0, description="订单金额 (美分)")
@@ -209,15 +194,6 @@ class TaskLog(SQLModel, table=True):
     action: str = Field(..., description="操作类型: create, cancel, match, etc.")
     previous_status: Optional[str] = Field(None, description="修改前状态")
     new_status: str = Field(..., description="修改后状态")
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-
-class SupplyLog(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True, sa_type=BigInteger)
-    supply_id: int = Field(..., sa_type=BigInteger, index=True)
-    operator_id: str = Field(..., description="操作人ID")
-    action: str = Field(..., description="操作类型")
-    previous_status: Optional[str] = Field(None)
-    new_status: str = Field(...)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 class OrderLog(SQLModel, table=True):
@@ -274,7 +250,6 @@ class UserProfilePublic(SQLModel):
     username: str = Field(description="用户名")
     nickname: Optional[str] = Field(None, description="用户昵称")
     avatar: Optional[str] = Field(None, description="头像URL")
-    history_supplies_count: int = Field(0, description="历史发布供给数量")
     history_tasks_count: int = Field(0, description="历史发布需求数量")
     successful_deals_count: int = Field(0, description="历史成功的成单数")
 
@@ -322,7 +297,6 @@ class OrderWithDetails(SQLModel):
     consumer: UserInfo
     provider: UserInfo
     task_id: Optional[int] = None
-    supply_id: Optional[int] = None
     amount: float
     currency: str = "usd"
     amount_cents: int = 0
@@ -337,6 +311,11 @@ class OrderWithDetails(SQLModel):
     dispute_reason: Optional[str] = None
     created_at: datetime
     start_time: Optional[datetime] = None
+    item_title: Optional[str] = None
+    item_address: Optional[str] = None
+    item_description: Optional[str] = None
+    item_category: Optional[str] = None
+    duration_minutes: Optional[int] = None
 
 class UserRegister(SQLModel):
     username: str = Field(..., description="用户名")
@@ -431,10 +410,6 @@ def _get_order_time_window(order: Order, session: Session):
         task = session.get(Task, order.task_id)
         if task:
             return task.valid_from, task.valid_to
-    if order.supply_id:
-        supply = session.get(Supply, order.supply_id)
-        if supply:
-            return supply.valid_from, supply.valid_to
     return None, None
 
 
@@ -811,11 +786,6 @@ def run_payment_housekeeping() -> None:
             _release_order_authorization(session, ord_item, operator_id="system", reason="pending_payment_timeout")
             ord_item.status = "canceled"
             session.add(ord_item)
-            if ord_item.supply_id:
-                sup = session.get(Supply, ord_item.supply_id)
-                if sup and sup.status == "pending_payment":
-                    sup.status = "created"
-                    session.add(sup)
             session.add(OrderLog(order_id=ord_item.id, operator_id="system", action="pending_payment_timeout", previous_status="pending_payment", new_status="canceled"))
         if stale_orders:
             session.commit()
@@ -871,11 +841,6 @@ def run_payment_housekeeping() -> None:
                             if t and t.status == "matched":
                                 t.status = "canceled"
                                 session.add(t)
-                        if ord_item.supply_id:
-                            s = session.get(Supply, ord_item.supply_id)
-                            if s and s.status == "matched":
-                                s.status = "created"
-                                session.add(s)
                         session.add(OrderLog(order_id=ord_item.id, operator_id="system", action="deferred_auth_failed", previous_status="matched", new_status="canceled"))
                         _log_payment_event(
                             session,
@@ -966,143 +931,103 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
 async def root():
     return {"status": "ok", "message": "VisionUber API is running"}
 
-@app.get("/feed", response_model=List[Union[SupplyRead, TaskRead]])
+@app.get("/feed", response_model=List[TaskRead])
 async def get_feed(
-    is_consumer: bool = Query(True, description="角色标识: True 为消费者(看供给), False 为供给者(看需求)"),
+    is_consumer: bool = Query(False, description="兼容旧参数，单边发单模式下始终返回待接单任务"),
+    category: Optional[str] = Query(None, description="可选品类过滤: housing, vehicle, onsite"),
     user_lat: Optional[float] = Query(None, description="用户当前纬度"),
     user_lng: Optional[float] = Query(None, description="用户当前经度"),
     session: Session = Depends(get_session)
 ):
     """
-    根据角色返回信息流:
-    - 消费者 (is_consumer=True): 看到的是周围的 [供给/服务]
-    - 供给者 (is_consumer=False): 看到的是周围的 [任务/需求]
+    返回周围待接单的验看需求 (Task) 信息流，支持按品类过滤并按距离升序排序
     """
     now = datetime.utcnow()
+    stmt = (
+        select(Task, User.nickname, User.avatar)
+        .join(User, Task.user_id == User.id)
+        .where(Task.status == "created")
+        .where(Task.valid_to > now)
+    )
+    if category and category in ("housing", "vehicle", "onsite"):
+        stmt = stmt.where(Task.category == category)
 
-    if is_consumer:
-        # 消费者看“谁能帮我看”
-        # pyrefly: ignore [bad-argument-type]
-        results = session.exec(select(Supply, User.nickname, User.avatar).join(User, Supply.user_id == User.id).where(Supply.status == "created").where(Supply.valid_to > now)).all()
-        items = []
-        for supply, nickname, avatar in results:
-            item = SupplyRead.model_validate(supply)
-            item.nickname = nickname
-            item.avatar = avatar
-            if user_lat is not None and user_lng is not None:
-                item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
-            items.append(item)
-            
+    # pyrefly: ignore [bad-argument-type]
+    results = session.exec(stmt).all()
+    items = []
+    for task, nickname, avatar in results:
+        item = TaskRead.model_validate(task)
+        item.nickname = nickname
+        item.avatar = avatar
         if user_lat is not None and user_lng is not None:
-            items = sorted(items, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
-    else:
-        # 供给者看“谁想看什么”
-        # pyrefly: ignore [bad-argument-type]
-        results = session.exec(select(Task, User.nickname, User.avatar).join(User, Task.user_id == User.id).where(Task.status == "created").where(Task.valid_to > now)).all()
-        items = []
-        for task, nickname, avatar in results:
-            item = TaskRead.model_validate(task)
-            item.nickname = nickname
-            item.avatar = avatar
-            if user_lat is not None and user_lng is not None:
-                item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
-            items.append(item)
-            
-        if user_lat is not None and user_lng is not None:
-            items = sorted(items, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
-        
+            item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
+        items.append(item)
+
+    if user_lat is not None and user_lng is not None:
+        items = sorted(items, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
+
     return items
 
 @app.post("/create")
 async def create_entry(
-    item_data: str = Form(..., description="The Task/Supply data as a JSON string"),
-    cover_file: Optional[UploadFile] = File(None, description="Optional cover image for the task/supply"),
-    is_consumer: bool = Query(True, description="角色标识: True 为消费者(发布需求), False 为供给者(发布服务)"),
+    item_data: str = Form(..., description="The Task data as a JSON string"),
+    cover_file: Optional[UploadFile] = File(None, description="Optional reference photo for the task"),
+    is_consumer: bool = Query(True, description="兼容旧参数"),
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user)
 ):
     """
-    创建发布: - 消费者 (is_consumer=True): 发布需求 - 供给者 (is_consumer=False): 发布服务
+    发布验看需求 (Task)
     """
     try:
         item = json.loads(item_data)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON format for item_data.")
 
-    # Handle file upload
     if cover_file:
         # pyrefly: ignore [missing-attribute]
         if not cover_file.content_type.startswith("image/"):
             raise HTTPException(status_code=400, detail="Only images are allowed for cover.")
-        
         # pyrefly: ignore [missing-attribute, not-iterable]
         file_extension = cover_file.filename.split(".")[-1] if "." in cover_file.filename else "jpg"
-        entity_type = "tasks" if is_consumer else "supplies"
-        file_path = f"{entity_type}/{current_user.id}/cover_{int(time.time())}.{file_extension}"
-
+        file_path = f"tasks/{current_user.id}/cover_{int(time.time())}.{file_extension}"
         content = await cover_file.read()
         # pyrefly: ignore [bad-argument-type]
         cover_image_url = await gcs_service.upload_file(content, file_path, cover_file.content_type)
-        
         item["cover_image_url"] = cover_image_url
 
-    # 移除客户端传入的临时 ID，统一由数据库自增分配
     item.pop("id", None)
-
-    # 强制使用当前登录用户的 ID，防止伪造
     item["user_id"] = current_user.id
-
-    # 强制设置状态为 created，忽略前端传入的状态
     item["status"] = "created"
+    if item.get("category") not in ("housing", "vehicle", "onsite"):
+        item["category"] = "onsite"
+    if item.get("access_type") not in ("meet_host", "exterior"):
+        item["access_type"] = "meet_host"
+    if item.get("duration_minutes") not in (30, 45, 60):
+        item["duration_minutes"] = 30
 
-    if is_consumer:
-        # 消费者发布需求前必须已绑定有效支付卡 (方案 2A)
-        if not _ensure_user_has_payment_method(current_user, session):
-            raise HTTPException(
-                status_code=402,
-                detail="PAYMENT_METHOD_REQUIRED: 发布需求前请先绑定支付卡",
-            )
-        try:
-            budget_val = float(item.get("budget", 0))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="无效的预算金额")
-        if ps.dollars_to_cents(budget_val) < ps.MIN_ORDER_AMOUNT_CENTS:
-            raise HTTPException(status_code=400, detail="需求预算最低为 $1.00 USD")
+    if not _ensure_user_has_payment_method(current_user, session):
+        raise HTTPException(
+            status_code=402,
+            detail="PAYMENT_METHOD_REQUIRED: Please link a payment card before posting a request",
+        )
+    try:
+        budget_val = float(item.get("budget", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid budget amount")
+    if ps.dollars_to_cents(budget_val) < ps.MIN_ORDER_AMOUNT_CENTS:
+        raise HTTPException(status_code=400, detail="Minimum budget is $1.00 USD")
 
-        try:
-            task_item = Task.model_validate(item) 
-            session.add(task_item)
-            session.commit()
-            session.refresh(task_item)
-            session.add(TaskLog(task_id=task_item.id, operator_id=current_user.id, action="create", previous_status=None, new_status="created"))
-            session.commit()
-            return {"status": "success", "task_id": task_item.id}
-        except ValidationError as e: 
-            raise HTTPException(status_code=400, detail=f"数据格式错误 (期望 Task): {e}")
-    else:
-        # 供给者发布供给前必须先完成 Stripe Connect 收款认证
-        if not _refresh_connect_onboarded_if_needed(current_user, session):
-            raise HTTPException(
-                status_code=402,
-                detail="STRIPE_CONNECT_REQUIRED: 发布供给前请先完成 Stripe Connect 收款账户设置",
-            )
-        try:
-            price_val = float(item.get("price", 0))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="无效的服务价格")
-        if ps.dollars_to_cents(price_val) < ps.MIN_ORDER_AMOUNT_CENTS:
-            raise HTTPException(status_code=400, detail="服务价格最低为 $1.00 USD")
-
-        try:
-            supply_item = Supply.model_validate(item) 
-            session.add(supply_item)
-            session.commit()
-            session.refresh(supply_item)
-            session.add(SupplyLog(supply_id=supply_item.id, operator_id=current_user.id, action="create", previous_status=None, new_status="created"))
-            session.commit()
-            return {"status": "success", "supply_id": supply_item.id}
-        except ValidationError as e:
-            raise HTTPException(status_code=400, detail=f"数据格式错误 (期望 Supply): {e}") 
+    try:
+        task_item = Task.model_validate(item)
+        session.add(task_item)
+        session.commit()
+        session.refresh(task_item)
+        session.add(TaskLog(task_id=task_item.id, operator_id=current_user.id, action="create", previous_status=None, new_status="created"))
+        session.commit()
+        return {"status": "success", "task_id": task_item.id}
+    except ValidationError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid Task payload: {e}")
 
 @app.post("/cancel")
 async def cancel_entry(
@@ -1111,65 +1036,43 @@ async def cancel_entry(
     current_user: User = Depends(get_current_user)
 ):
     """
-    取消发布的任务、供给或订单
+    取消发布的任务或订单
     """
-    if req.type not in ["task", "supply", "order"]:
-        raise HTTPException(status_code=400, detail="Invalid type. Must be 'task', 'supply' or 'order'")
+    if req.type not in ["task", "order"]:
+        raise HTTPException(status_code=400, detail="Invalid type. Must be 'task' or 'order'")
 
     if req.type == "order":
         order = session.get(Order, req.id)
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
-        
+
         if current_user.id not in [order.consumer_id, order.provider_id]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         if order.status != "matched":
-             raise HTTPException(status_code=400, detail="Only matched orders can be canceled")
+            raise HTTPException(status_code=400, detail="Only matched orders can be canceled")
 
-        item = None
-        is_publisher = False
-        
-        if order.task_id:
-            item = session.get(Task, order.task_id)
-            if item and item.user_id == current_user.id:
-                is_publisher = True
-        elif order.supply_id:
-            item = session.get(Supply, order.supply_id)
-            if item and item.user_id == current_user.id:
-                is_publisher = True
-        
+        item = session.get(Task, order.task_id) if order.task_id else None
+        is_publisher = bool(item and item.user_id == current_user.id)
+
         previous_order_status = order.status
-        # 先执行资金取消/违约金扣款与供给者赔付逻辑
         penalty_result = _apply_order_cancel_payment(session, order, operator_id=current_user.id)
 
-        # 1. 发布者取消 -> 逻辑同取消 Task/Supply (双向取消)
-        if is_publisher:
-            order.status = "canceled"
-            session.add(order)
-            session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="cancel", previous_status=previous_order_status, new_status="canceled"))
-            if item:
-                prev_item_status = item.status
+        order.status = "canceled"
+        session.add(order)
+        session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="cancel", previous_status=previous_order_status, new_status="canceled"))
+
+        if item:
+            prev_item_status = item.status
+            if is_publisher:
                 item.status = "canceled"
                 session.add(item)
-                if isinstance(item, Task):
-                    session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="cancel_by_order", previous_status=prev_item_status, new_status="canceled"))
-                elif isinstance(item, Supply):
-                    session.add(SupplyLog(supply_id=item.id, operator_id=current_user.id, action="cancel_by_order", previous_status=prev_item_status, new_status="canceled"))
-        # 2. 接单者/下单者取消 -> 订单取消，Task/Supply 回归池子
-        else:
-            order.status = "canceled"
-            session.add(order)
-            session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="cancel", previous_status=previous_order_status, new_status="canceled"))
-            if item:
-                prev_item_status = item.status
+                session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="cancel_by_order", previous_status=prev_item_status, new_status="canceled"))
+            else:
                 item.status = "created"
                 session.add(item)
-                if isinstance(item, Task):
-                    session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="revert_by_order_cancel", previous_status=prev_item_status, new_status="created"))
-                elif isinstance(item, Supply):
-                    session.add(SupplyLog(supply_id=item.id, operator_id=current_user.id, action="revert_by_order_cancel", previous_status=prev_item_status, new_status="created"))
-        
+                session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="revert_by_order_cancel", previous_status=prev_item_status, new_status="created"))
+
         session.commit()
         return {
             "status": "success",
@@ -1179,40 +1082,21 @@ async def cancel_entry(
             "rule_code": penalty_result["rule_code"],
         }
 
-    item = None
-    if req.type == "task":
-        item = session.get(Task, req.id)
-    else:
-        item = session.get(Supply, req.id)
-
+    item = session.get(Task, req.id)
     if not item:
-        raise HTTPException(status_code=404, detail=f"{req.type} not found")
-
-    # 1. 校验是否是用户发布的
+        raise HTTPException(status_code=404, detail="task not found")
     if item.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Permission denied")
-
-    # 2. 校验状态
     if item.status not in ["created", "matched"]:
         raise HTTPException(status_code=400, detail="Only created or matched items can be canceled")
 
-    # 3. 修改状态
     previous_status = item.status
     item.status = "canceled"
     session.add(item)
-    
-    if req.type == "task":
-        session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="cancel", previous_status=previous_status, new_status="canceled"))
-    else:
-        session.add(SupplyLog(supply_id=item.id, operator_id=current_user.id, action="cancel", previous_status=previous_status, new_status="canceled"))
+    session.add(TaskLog(task_id=item.id, operator_id=current_user.id, action="cancel", previous_status=previous_status, new_status="canceled"))
 
     if previous_status == "matched":
-        # 找到关联的订单也取消
-        if req.type == "task":
-            order = session.exec(select(Order).where(Order.task_id == item.id).where(Order.status != "canceled")).first()
-        else:
-            order = session.exec(select(Order).where(Order.supply_id == item.id).where(Order.status != "canceled")).first()
-        
+        order = session.exec(select(Order).where(Order.task_id == item.id).where(Order.status != "canceled")).first()
         if order:
             prev_ord_status = order.status
             _apply_order_cancel_payment(session, order, operator_id=current_user.id)
@@ -1221,7 +1105,7 @@ async def cancel_entry(
             session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="cancel_by_item", previous_status=prev_ord_status, new_status="canceled"))
 
     session.commit()
-    return {"status": "success", "message": f"{req.type} canceled"}
+    return {"status": "success", "message": "task canceled"}
 
 @app.get("/task/{task_id}", response_model=TaskRead)
 async def get_task_detail(
@@ -1246,29 +1130,6 @@ async def get_task_detail(
         item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
     return item
 
-@app.get("/supply/{supply_id}", response_model=SupplyRead)
-async def get_supply_detail(
-    supply_id: int,
-    user_lat: Optional[float] = Query(None, description="用户当前纬度"),
-    user_lng: Optional[float] = Query(None, description="用户当前经度"),
-    session: Session = Depends(get_session)
-):
-    """
-    获取单个供给详情
-    """
-    # pyrefly: ignore [bad-argument-type]
-    result = session.exec(select(Supply, User.nickname, User.avatar).join(User, Supply.user_id == User.id).where(Supply.id == supply_id)).first()
-    if not result:
-        raise HTTPException(status_code=404, detail="Supply not found")
-    
-    supply, nickname, avatar = result
-    item = SupplyRead.model_validate(supply)
-    item.nickname = nickname
-    item.avatar = avatar
-    if user_lat is not None and user_lng is not None:
-        item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
-    return item
-
 @app.get("/search")
 async def search(
     q: str,
@@ -1283,37 +1144,39 @@ async def search(
     - 供给者 (is_consumer=False): 搜索任务库
     """
     now = datetime.utcnow()
+    keyword = q.strip()
+    pattern = f"%{keyword}%"
 
-    if is_consumer:
-        # pyrefly: ignore [bad-argument-type, missing-attribute]
-        db_results = session.exec(select(Supply, User.nickname, User.avatar).join(User, Supply.user_id == User.id).where(Supply.title.contains(q)).where(Supply.status == "created").where(Supply.valid_to > now).order_by(Supply.rating.desc())).all()
-        results = []
-        for supply, nickname, avatar in db_results:
-            item = SupplyRead.model_validate(supply)
-            item.nickname = nickname
-            item.avatar = avatar
-            if user_lat is not None and user_lng is not None:
-                item.distance_km = round(haversine_distance(user_lat, user_lng, supply.lat, supply.lng), 2)
-            results.append(item)
-        target = "supply"
+    # pyrefly: ignore [bad-argument-type, missing-attribute]
+    db_results = session.exec(
+        select(Task, User.nickname, User.avatar)
+        .join(User, Task.user_id == User.id)
+        .where(
+            or_(
+                col(Task.title).ilike(pattern),
+                col(Task.description).ilike(pattern),
+                col(Task.address_text).ilike(pattern),
+                col(Task.formatted_address).ilike(pattern),
+                col(Task.unit_note).ilike(pattern),
+                col(Task.category).ilike(pattern),
+            )
+        )
+        .where(Task.status == "created")
+        .where(Task.valid_to > now)
+        .order_by(col(Task.created_at).desc())
+    ).all()
+    results = []
+    for task, nickname, avatar in db_results:
+        item = TaskRead.model_validate(task)
+        item.nickname = nickname
+        item.avatar = avatar
         if user_lat is not None and user_lng is not None:
-            results = sorted(results, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
-    else:
-        # pyrefly: ignore [bad-argument-type, missing-attribute]
-        db_results = session.exec(select(Task, User.nickname, User.avatar).join(User, Task.user_id == User.id).where(Task.title.contains(q)).where(Task.status == "created").where(Task.valid_to > now)).all()
-        results = []
-        for task, nickname, avatar in db_results:
-            item = TaskRead.model_validate(task)
-            item.nickname = nickname
-            item.avatar = avatar
-            if user_lat is not None and user_lng is not None:
-                item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
-            results.append(item)
-        target = "task"
-        if user_lat is not None and user_lng is not None:
-            results = sorted(results, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
+            item.distance_km = round(haversine_distance(user_lat, user_lng, task.lat, task.lng), 2)
+        results.append(item)
+    if user_lat is not None and user_lng is not None:
+        results = sorted(results, key=lambda x: x.distance_km if x.distance_km is not None else float('inf'))
 
-    return {"query": q, "target": target, "results": results}
+    return {"query": q, "target": "task", "results": results}
 
 @app.get("/history/task", response_model=List[Task])
 async def get_task_history(
@@ -1350,38 +1213,6 @@ async def get_task_history(
         tasks.append(task)
         
     return tasks
-
-@app.get("/history/supply", response_model=List[Supply])
-async def get_supply_history(
-    session: Session = Depends(get_session),
-    current_user: User = Depends(get_current_user)
-):
-    
-    """
-    获取当前用户的发布服务(Supply)历史
-    状态逻辑: 优先读取关联 Order 的状态
-    """
-    statement = (
-        select(Supply, Order.status)
-        # pyrefly: ignore [bad-argument-type]
-        .outerjoin(Order, (col(Order.supply_id) == col(Supply.id)) & (~col(Order.status).in_(["canceled", "pending_payment"])))
-        .where(Supply.user_id == current_user.id)
-        # pyrefly: ignore [missing-attribute]
-        .order_by(Supply.created_at.desc())
-    )
-    results = session.exec(statement).all()
-    
-    supplies = []
-    now = datetime.utcnow()
-    for supply, order_status in results:
-        if order_status:
-            supply.status = order_status
-            
-        if supply.status in ["created", "matched"] and supply.valid_to < now:
-            supply.status = "timeout"
-        supplies.append(supply)
-        
-    return supplies
 
 def verify_google_token(token: str) -> dict:
     """
@@ -1620,17 +1451,12 @@ async def get_user_profile(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    # 1. 历史发布供给数量
-    supplies_count = session.exec(
-        select(func.count()).select_from(Supply).where(Supply.user_id == user_id)
-    ).one()
-
-    # 2. 历史发布需求数量
+    # 1. 历史发布需求数量
     tasks_count = session.exec(
         select(func.count()).select_from(Task).where(Task.user_id == user_id)
     ).one()
 
-    # 3. 历史成功的成单数 (状态为 matched, live_start, live_end, paied 等非取消/非超时订单)
+    # 2. 历史成功的成单数
     deals_count = session.exec(
         select(func.count())
         .select_from(Order)
@@ -1645,7 +1471,6 @@ async def get_user_profile(
         username=user.username,
         nickname=user.nickname or user.username,
         avatar=user.avatar,
-        history_supplies_count=supplies_count,
         history_tasks_count=tasks_count,
         successful_deals_count=deals_count
     )
@@ -1658,25 +1483,25 @@ def _build_order_with_details(
     consumer: User,
     provider: User,
     task: Optional[Task],
-    supply: Optional[Supply],
 ) -> OrderWithDetails:
     now = datetime.utcnow()
     display_status = order.status
     if display_status == "paied":
         display_status = "paid"
-    if display_status == "matched":
-        if task and task.valid_to < now:
-            display_status = "timeout"
-        elif supply and supply.valid_to < now:
-            display_status = "timeout"
+    if display_status == "matched" and task and task.valid_to < now:
+        display_status = "timeout"
 
-    start_time = task.valid_from if task else (supply.valid_from if supply else None)
+    start_time = task.valid_from if task else None
+    item_title = task.title if task else None
+    item_address = (task.formatted_address or task.address_text) if task else None
+    item_description = task.description if task else None
+    item_category = task.category if task else None
+    duration_minutes = task.duration_minutes if task else None
     return OrderWithDetails(
         id=order.id,
         consumer=UserInfo(id=consumer.id, username=consumer.username, nickname=consumer.nickname, avatar=consumer.avatar),
         provider=UserInfo(id=provider.id, username=provider.username, nickname=provider.nickname, avatar=provider.avatar),
         task_id=order.task_id,
-        supply_id=order.supply_id,
         amount=order.amount,
         currency=order.currency or ps.STRIPE_CURRENCY,
         amount_cents=_get_order_amount_cents(order),
@@ -1691,6 +1516,11 @@ def _build_order_with_details(
         dispute_reason=order.dispute_reason,
         created_at=order.created_at,
         start_time=start_time,
+        item_title=item_title,
+        item_address=item_address,
+        item_description=item_description,
+        item_category=item_category,
+        duration_minutes=duration_minutes,
     )
 
 
@@ -1823,234 +1653,6 @@ async def accept_task(
     }
 
 
-@app.post("/orders/supply/{supply_id}/book")
-async def book_supply(
-    supply_id: int,
-    session: Session = Depends(get_session),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    消费者预订供给:
-    - 对 Supply 加行锁防并发超卖
-    - 超过 5 天开播: 校验已绑卡后直接成单 (pending_auth，开播前 24h 自动预授权)
-    - 5 天内开播: 创建 5 分钟临时锁单 pending_payment，返回 PaymentIntent(manual) client_secret 给前端拉起 PaymentSheet 冻结
-    """
-    now = datetime.utcnow()
-    supply = session.exec(
-        select(Supply).where(Supply.id == supply_id).with_for_update()
-    ).first()
-    if not supply:
-        raise HTTPException(status_code=404, detail="Supply not found")
-    if supply.user_id == current_user.id:
-        raise HTTPException(status_code=400, detail="Cannot book your own supply")
-
-    # 如果处于超过 5 分钟未支付的僵死锁单，自动释放
-    if supply.status == "pending_payment":
-        stale_cutoff = now - timedelta(minutes=ps.PENDING_BOOKING_TIMEOUT_MINUTES)
-        pending_ord = session.exec(
-            select(Order).where(
-                Order.supply_id == supply.id,
-                Order.status == "pending_payment",
-            )
-        ).first()
-        if pending_ord and (pending_ord.created_at < stale_cutoff or pending_ord.consumer_id == current_user.id):
-            _release_order_authorization(session, pending_ord, operator_id=current_user.id, reason="rebook_cleanup")
-            pending_ord.status = "canceled"
-            session.add(pending_ord)
-            supply.status = "created"
-            session.add(supply)
-            session.flush()
-
-    if supply.status != "created":
-        raise HTTPException(status_code=400, detail="Supply is not available")
-    if supply.valid_to < now:
-        raise HTTPException(status_code=400, detail="Supply has expired")
-
-    amount_cents = ps.dollars_to_cents(supply.price)
-    if amount_cents < ps.MIN_ORDER_AMOUNT_CENTS:
-        raise HTTPException(status_code=400, detail="Supply price must be at least $1.00 USD")
-
-    provider = session.get(User, supply.user_id)
-    if not provider or not _refresh_connect_onboarded_if_needed(provider, session):
-        raise HTTPException(
-            status_code=400,
-            detail="PROVIDER_NOT_ONBOARDED: 供给者尚未完成收款账户设置，暂时无法预订",
-        )
-
-    defer_auth = ps.should_defer_authorization(supply.valid_from, now=now)
-
-    if defer_auth:
-        if not _ensure_user_has_payment_method(current_user, session):
-            raise HTTPException(
-                status_code=402,
-                detail="PAYMENT_METHOD_REQUIRED: 预约 5 天后的服务需先绑定支付卡",
-            )
-        order = Order(
-            consumer_id=current_user.id,
-            provider_id=supply.user_id,
-            supply_id=supply.id,
-            amount=supply.price,
-            currency=ps.STRIPE_CURRENCY,
-            amount_cents=amount_cents,
-            status="matched",
-            payment_status="pending_auth",
-        )
-        supply.status = "matched"
-        session.add(order)
-        session.add(supply)
-        session.flush()
-        session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status=None, new_status="matched"))
-        session.add(SupplyLog(supply_id=supply.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
-        session.commit()
-        session.refresh(order)
-        return {
-            "status": "success",
-            "requires_payment_sheet": False,
-            "order_id": order.id,
-            "payment_status": order.payment_status,
-            "message": "Supply booked (deferred authorization)",
-            "start_time": supply.valid_from,
-        }
-
-    # 5 天内开播: 创建 pending_payment 锁单并返回 PaymentSheet 预授权参数
-    customer_id = ps.ensure_stripe_customer(current_user, session)
-    order = Order(
-        consumer_id=current_user.id,
-        provider_id=supply.user_id,
-        supply_id=supply.id,
-        amount=supply.price,
-        currency=ps.STRIPE_CURRENCY,
-        amount_cents=amount_cents,
-        status="pending_payment",
-        payment_status="pending_payment",
-    )
-    supply.status = "pending_payment"
-    session.add(order)
-    session.add(supply)
-    session.flush()
-
-    idem_key = f"book_auth_order_{order.id}"
-    try:
-        intent_bundle = ps.create_on_session_hold_intent(
-            order_id=order.id or 0,
-            amount_cents=amount_cents,
-            currency=ps.STRIPE_CURRENCY,
-            customer_id=customer_id,
-            metadata={
-                "order_id": str(order.id),
-                "supply_id": str(supply.id),
-                "consumer_id": current_user.id,
-                "provider_id": supply.user_id,
-            },
-            idempotency_key=idem_key,
-        )
-    except Exception as e:
-        session.rollback()
-        raise HTTPException(status_code=400, detail=f"创建预授权支付单失败: {str(e)}")
-
-    order.stripe_payment_intent_id = intent_bundle["payment_intent_id"]
-    session.add(order)
-    session.commit()
-    session.refresh(order)
-
-    return {
-        "status": "requires_payment",
-        "requires_payment_sheet": True,
-        "order_id": order.id,
-        "client_secret": intent_bundle["client_secret"],
-        "ephemeral_key": intent_bundle["ephemeral_key"],
-        "customer_id": intent_bundle["customer_id"],
-        "amount_cents": amount_cents,
-        "currency": ps.STRIPE_CURRENCY,
-        "start_time": supply.valid_from,
-    }
-
-
-@app.post("/orders/{order_id}/confirm-auth")
-async def confirm_booking_auth(
-    order_id: int,
-    session: Session = Depends(get_session),
-    current_user: User = Depends(get_current_user),
-):
-    """前端完成 Supply 预订的 PaymentSheet 预授权后确认成单"""
-    order = session.get(Order, order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    if order.consumer_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Permission denied")
-    if order.status == "matched" and order.payment_status == "authorized":
-        return {"status": "success", "order_id": order.id, "order_status": order.status, "payment_status": order.payment_status}
-    if order.status != "pending_payment" or not order.stripe_payment_intent_id:
-        raise HTTPException(status_code=400, detail=f"Order cannot confirm auth in status: {order.status}")
-
-    pi_info = ps.retrieve_payment_intent_status(order.stripe_payment_intent_id)
-    if pi_info["status"] not in ["requires_capture", "succeeded"]:
-        raise HTTPException(status_code=400, detail=f"预授权尚未完成，当前状态: {pi_info['status']}")
-
-    order.status = "matched"
-    order.payment_status = "authorized" if pi_info["status"] == "requires_capture" else "captured"
-    if pi_info.get("latest_charge"):
-        order.stripe_charge_id = pi_info["latest_charge"]
-    session.add(order)
-
-    if order.supply_id:
-        supply = session.get(Supply, order.supply_id)
-        if supply and supply.status in ["pending_payment", "created"]:
-            supply.status = "matched"
-            session.add(supply)
-            session.add(SupplyLog(supply_id=supply.id, operator_id=current_user.id, action="match", previous_status="created", new_status="matched"))
-
-    session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="create", previous_status="pending_payment", new_status="matched"))
-    _log_payment_event(
-        session,
-        action="authorize",
-        status_str="succeeded",
-        order_id=order.id,
-        user_id=current_user.id,
-        amount_cents=_get_order_amount_cents(order),
-        currency=order.currency,
-        stripe_object_id=order.stripe_payment_intent_id,
-        detail="supply_book_payment_sheet",
-    )
-    session.commit()
-
-    # 同步买家刚刚在 PaymentSheet 中保存的默认卡
-    try:
-        ps.sync_user_default_payment_method(current_user, session, payment_method_id=pi_info.get("payment_method"))
-    except Exception as e:
-        print(f"Notice syncing card after booking auth: {e}")
-
-    return {"status": "success", "order_id": order.id, "order_status": order.status, "payment_status": order.payment_status}
-
-
-@app.post("/orders/{order_id}/abort-booking")
-async def abort_booking(
-    order_id: int,
-    session: Session = Depends(get_session),
-    current_user: User = Depends(get_current_user),
-):
-    """前端取消/关闭 PaymentSheet 时立即释放锁单，让供给回归池子"""
-    order = session.get(Order, order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    if order.consumer_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Permission denied")
-    if order.status != "pending_payment":
-        return {"status": "success", "message": "Order is not pending_payment"}
-
-    _release_order_authorization(session, order, operator_id=current_user.id, reason="booking_aborted")
-    order.status = "canceled"
-    session.add(order)
-    if order.supply_id:
-        supply = session.get(Supply, order.supply_id)
-        if supply and supply.status == "pending_payment":
-            supply.status = "created"
-            session.add(supply)
-    session.add(OrderLog(order_id=order.id, operator_id=current_user.id, action="abort_booking", previous_status="pending_payment", new_status="canceled"))
-    session.commit()
-    return {"status": "success", "message": "Booking aborted"}
-
-
 @app.get("/orders/{order_id}/cancel-preview", response_model=CancelPreviewResponse)
 async def get_cancel_preview(
     order_id: int,
@@ -2126,26 +1728,24 @@ async def get_orders(
     Provider = aliased(User)
 
     # pyrefly: ignore [no-matching-overload]
-    statement = select(Order, Consumer, Provider, Task, Supply).join(
+    statement = select(Order, Consumer, Provider, Task).join(
         Consumer, Order.consumer_id == Consumer.id
     ).join(
         Provider, Order.provider_id == Provider.id
     ).outerjoin(
         Task, Order.task_id == Task.id
-    ).outerjoin(
-        Supply, Order.supply_id == Supply.id
     ).where(
-        (Order.consumer_id == current_user.id) | 
+        (Order.consumer_id == current_user.id) |
         (Order.provider_id == current_user.id)
     ).where(
         Order.status != "pending_payment"
     )
-    
+
     results = session.exec(statement).all()
-    
+
     orders_data = [
-        _build_order_with_details(order, consumer, provider, task, supply)
-        for order, consumer, provider, task, supply in results
+        _build_order_with_details(order, consumer, provider, task)
+        for order, consumer, provider, task in results
     ]
 
     active_priority = {
@@ -2176,28 +1776,26 @@ async def get_order_detail(
     Provider = aliased(User)
 
     # pyrefly: ignore [no-matching-overload]
-    statement = select(Order, Consumer, Provider, Task, Supply).join(
+    statement = select(Order, Consumer, Provider, Task).join(
         Consumer, Order.consumer_id == Consumer.id
     ).join(
         Provider, Order.provider_id == Provider.id
     ).outerjoin(
         Task, Order.task_id == Task.id
-    ).outerjoin(
-        Supply, Order.supply_id == Supply.id
     ).where(Order.id == order_id)
-    
+
     result = session.exec(statement).first()
-    
+
     if not result:
         raise HTTPException(status_code=404, detail="Order not found")
-        
-    order, consumer, provider, task, supply = result
-    
+
+    order, consumer, provider, task = result
+
     # 权限校验：只能查看与自己相关的订单
     if current_user.id not in [order.consumer_id, order.provider_id]:
         raise HTTPException(status_code=403, detail="Permission denied")
 
-    return _build_order_with_details(order, consumer, provider, task, supply)
+    return _build_order_with_details(order, consumer, provider, task)
 
 
 @app.post("/orders/{order_id}/confirm")
@@ -2396,14 +1994,38 @@ async def get_rtc_token(
     if allow_rtc:
         token = auth_utils.create_agora_token(channel_name, agora_uid)
     
+    # 4. 查询目标验看地点与服务端防伪时间/校验码
+    target_lat = None
+    target_lng = None
+    target_address = None
+    target_title = None
+    if order.task_id:
+        task = session.get(Task, order.task_id)
+        if task:
+            target_lat = task.lat
+            target_lng = task.lng
+            target_address = task.formatted_address or task.address_text
+            target_title = task.title
+
+    server_now_utc = datetime.now(timezone.utc)
+    proof_seed = f"{order.id}:{order.consumer_id}:{order.provider_id}:{order.created_at.isoformat()}"
+    proof_hash = hashlib.sha256(proof_seed.encode("utf-8")).hexdigest()[:6].upper()
+    verification_code = f"LE-{order.id}-{proof_hash}"
+
     print(f"[Agora Debug] User={agora_uid} requesting RTC Token for Channel={channel_name}")
-    
+
     return {
         "app_id": auth_utils.AGORA_APP_ID,
         "token": token,
         "channel_name": channel_name,
-        "uid": agora_uid, # 返回处理后的 UID (无减号)
-        "peer_uid": peer_uid # 返回对方的 UID，用于 P2P 消息
+        "uid": agora_uid,  # 返回处理后的 UID (无减号)
+        "peer_uid": peer_uid,  # 返回对方的 UID，用于 P2P 消息
+        "target_lat": target_lat,
+        "target_lng": target_lng,
+        "target_address": target_address,
+        "target_title": target_title,
+        "server_time_utc": server_now_utc.isoformat(),
+        "verification_code": verification_code,
     }
 
 @app.post("/orders/{order_id}/live-join")
@@ -2867,11 +2489,6 @@ async def stripe_webhook(
             order.payment_status = "authorized"
             order.stripe_payment_intent_id = pi_id
             session.add(order)
-            if order.supply_id:
-                sup = session.get(Supply, order.supply_id)
-                if sup and sup.status in ["pending_payment", "created"]:
-                    sup.status = "matched"
-                    session.add(sup)
             session.add(OrderLog(order_id=order.id, operator_id="stripe_webhook", action="webhook_auth_confirmed", previous_status="pending_payment", new_status="matched"))
             _log_payment_event(session, action="webhook", order_id=order.id, stripe_object_id=pi_id, detail="payment_intent.amount_capturable_updated")
             session.commit()
