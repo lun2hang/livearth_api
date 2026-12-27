@@ -15,6 +15,7 @@ import os
 import asyncio
 import stripe
 import hashlib
+import html
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 import auth_utils
@@ -250,7 +251,9 @@ class UserProfilePublic(SQLModel):
     username: str = Field(description="用户名")
     nickname: Optional[str] = Field(None, description="用户昵称")
     avatar: Optional[str] = Field(None, description="头像URL")
+    created_at: Optional[datetime] = Field(None, description="注册时间")
     history_tasks_count: int = Field(0, description="历史发布需求数量")
+    completed_inspections_count: int = Field(0, description="作为检验员完成的订单数")
     successful_deals_count: int = Field(0, description="历史成功的成单数")
 
 class SetupIntentResponse(SQLModel):
@@ -1456,7 +1459,15 @@ async def get_user_profile(
         select(func.count()).select_from(Task).where(Task.user_id == user_id)
     ).one()
 
-    # 2. 历史成功的成单数
+    # 2. 作为检验员完成的订单数
+    completed_inspections_count = session.exec(
+        select(func.count())
+        .select_from(Order)
+        .where(Order.provider_id == user_id)
+        .where(col(Order.status).in_(["live_end", "pending_settlement", "paid", "paied"]))
+    ).one()
+
+    # 3. 历史成功的成单数
     deals_count = session.exec(
         select(func.count())
         .select_from(Order)
@@ -1471,7 +1482,9 @@ async def get_user_profile(
         username=user.username,
         nickname=user.nickname or user.username,
         avatar=user.avatar,
+        created_at=user.created_at,
         history_tasks_count=tasks_count,
+        completed_inspections_count=completed_inspections_count,
         successful_deals_count=deals_count
     )
 
@@ -2549,6 +2562,235 @@ async def stripe_webhook(
             session.commit()
 
     return {"status": "success"}
+
+
+# --- 分享落地页 & Universal Links / App Links ---
+
+@app.get("/.well-known/apple-app-site-association")
+async def apple_app_site_association():
+    """iOS Universal Links 验证文件（上线绑定域名后在 .env 配置 APPLE_TEAM_ID 即可生效）"""
+    team_id = os.getenv("APPLE_TEAM_ID", "TEAMIDPLACEHOLDER")
+    bundle_id = os.getenv("IOS_BUNDLE_ID", "com.example.livearthApp")
+    return {
+        "applinks": {
+            "apps": [],
+            "details": [
+                {
+                    "appID": f"{team_id}.{bundle_id}",
+                    "paths": ["/share/task/*"],
+                }
+            ],
+        }
+    }
+
+
+@app.get("/.well-known/assetlinks.json")
+async def android_asset_links():
+    """Android App Links 验证文件（上线后在 .env 配置 ANDROID_SHA256_FINGERPRINT 即可生效）"""
+    package_name = os.getenv("ANDROID_PACKAGE_NAME", "com.example.livearth_app")
+    sha256 = os.getenv("ANDROID_SHA256_FINGERPRINT", "")
+    return [
+        {
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": package_name,
+                "sha256_cert_fingerprints": [sha256] if sha256 else [],
+            },
+        }
+    ]
+
+
+@app.get("/share/task/{task_id}", response_class=HTMLResponse)
+async def share_task_page(
+    task_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """
+    分享落地页:
+    - 自带 Open Graph / Twitter Card Meta 标签，粘贴到 FB / TikTok / iMessage / WhatsApp 自动渲染预览卡片
+    - 未安装 App 的用户可直接在浏览器查看完整验看需求与清单
+    - 底部固定栏提供 Open in App (livearth://task/{id}) 与 Download App 按钮
+    """
+    result = session.exec(
+        select(Task, User.nickname)
+        .join(User, Task.user_id == User.id)
+        .where(Task.id == task_id)
+    ).first()
+    if not result:
+        return HTMLResponse(
+            status_code=404,
+            content="""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Request Not Found · LocalEyes</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif;background:#F7F6F2;color:#18181B;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}.card{background:#fff;border:1px solid #EEECE6;border-radius:22px;padding:32px;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.05)}</style>
+</head><body><div class="card"><h2>Inspection Request Not Found</h2><p style="color:#71717A">This link may have expired or been removed.</p></div></body></html>""",
+        )
+
+    task, nickname = result
+    category_map = {
+        "housing": ("Apartment Inspection", "🏢"),
+        "vehicle": ("Used Car Inspection", "🚗"),
+        "onsite": ("On-Site Verification", "📍"),
+    }
+    cat_label, cat_emoji = category_map.get(task.category or "onsite", ("On-Site Verification", "📍"))
+    price_str = f"${int(task.budget)}" if task.budget == int(task.budget) else f"${task.budget:.2f}"
+    address = task.formatted_address or task.address_text or "Pinned GPS Location"
+    start_str = task.valid_from.strftime("%b %d · %H:%M UTC")
+    access_label = "Meet Agent / Seller" if task.access_type == "meet_host" else "Public / Exterior Only"
+    deep_link = f"livearth://task/{task.id}"
+    ios_store_url = os.getenv("IOS_APP_STORE_URL", "https://apps.apple.com/")
+    android_store_url = os.getenv("ANDROID_PLAY_STORE_URL", "https://play.google.com/store")
+    share_url = str(request.url)
+
+    og_title = html.escape(f"{price_str} · {task.title} | LocalEyes")
+    og_desc = html.escape(
+        f"{cat_label} in {address} · {task.duration_minutes} min live GPS-verified video inspection."
+    )
+    og_image_tag = (
+        f'<meta property="og:image" content="{html.escape(task.cover_image_url)}">'
+        if task.cover_image_url
+        else ""
+    )
+
+    safe_title = html.escape(task.title)
+    safe_addr = html.escape(address)
+    safe_unit = html.escape(task.unit_note) if task.unit_note else ""
+    safe_nick = html.escape(nickname or "LocalEyes Member")
+    safe_desc = html.escape(task.description or "Live on-site video walkthrough with GPS proof.").replace("\n", "<br>")
+    cover_html = (
+        f'<img class="cover" src="{html.escape(task.cover_image_url)}" alt="Reference photo" />'
+        if task.cover_image_url
+        else ""
+    )
+    unit_html = f'<div class="meta-sub">{safe_unit}</div>' if safe_unit else ""
+
+    status_badge = "Open · Accepting Inspector" if task.status == "created" else task.status.replace("_", " ").title()
+
+    page_html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>{og_title}</title>
+  <meta name="description" content="{og_desc}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="LocalEyes" />
+  <meta property="og:url" content="{html.escape(share_url)}" />
+  <meta property="og:title" content="{og_title}" />
+  <meta property="og:description" content="{og_desc}" />
+  {og_image_tag}
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="{og_title}" />
+  <meta name="twitter:description" content="{og_desc}" />
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 0 0 104px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: #F7F6F2;
+      color: #18181B;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .wrap {{ max-width: 520px; margin: 0 auto; padding: 18px 16px; }}
+    .topbar {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }}
+    .brand {{ display: flex; align-items: center; gap: 10px; font-weight: 900; font-size: 20px; letter-spacing: -0.4px; }}
+    .logo {{
+      width: 34px; height: 34px; border-radius: 11px; background: linear-gradient(135deg, #2563EB, #3B82F6);
+      display: flex; align-items: center; justify-content: center; color: #fff; font-size: 16px; position: relative;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    }}
+    .logo::after {{
+      content: ""; position: absolute; top: -2px; right: -2px; width: 10px; height: 10px;
+      border-radius: 50%; background: #10B981; border: 2px solid #F7F6F2;
+    }}
+    .gps-pill {{
+      background: rgba(16, 185, 129, 0.12); color: #10B981; font-size: 12px; font-weight: 700;
+      padding: 5px 10px; border-radius: 14px;
+    }}
+    .card {{
+      background: #fff; border: 1px solid #EEECE6; border-radius: 22px; padding: 18px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.04); margin-bottom: 12px;
+    }}
+    .cover {{ width: 100%; height: 200px; object-fit: cover; border-radius: 16px; margin-bottom: 14px; display: block; }}
+    .row-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
+    .chip {{
+      display: inline-flex; align-items: center; gap: 5px; background: #F7F6F2; border: 1px solid #EEECE6;
+      border-radius: 10px; padding: 4px 9px; font-size: 12px; font-weight: 700; color: #18181B;
+    }}
+    .price {{
+      background: #2563EB; color: #fff; font-size: 16px; font-weight: 800;
+      padding: 5px 13px; border-radius: 12px;
+    }}
+    h1 {{ font-size: 20px; line-height: 1.3; margin: 0 0 12px; font-weight: 800; letter-spacing: -0.3px; }}
+    .meta {{ display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; color: #52525B; }}
+    .meta-item {{ display: flex; align-items: flex-start; gap: 8px; }}
+    .meta-sub {{ font-size: 12px; color: #71717A; margin-top: 2px; }}
+    .section-title {{ font-size: 12px; font-weight: 800; letter-spacing: 0.6px; color: #A1A1AA; margin: 0 0 8px; text-transform: uppercase; }}
+    .desc {{ font-size: 14px; line-height: 1.6; color: #27272A; }}
+    .footer-bar {{
+      position: fixed; left: 0; right: 0; bottom: 0;
+      background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(12px);
+      border-top: 1px solid #EEECE6; padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    }}
+    .footer-inner {{ max-width: 520px; margin: 0 auto; display: flex; gap: 10px; }}
+    .btn {{
+      flex: 1; text-align: center; text-decoration: none; font-size: 14px; font-weight: 800;
+      padding: 13px 14px; border-radius: 14px; display: inline-flex; align-items: center; justify-content: center;
+    }}
+    .btn-primary {{ background: #2563EB; color: #fff; }}
+    .btn-secondary {{ background: #18181B; color: #fff; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand"><div class="logo">⌖</div>LocalEyes</div>
+      <div class="gps-pill">✓ GPS Verified</div>
+    </div>
+
+    <div class="card">
+      {cover_html}
+      <div class="row-top">
+        <span class="chip">{cat_emoji} {html.escape(cat_label)}</span>
+        <span class="price">{price_str} USD</span>
+      </div>
+      <h1>{safe_title}</h1>
+      <div class="meta">
+        <div class="meta-item"><span>📍</span><div><strong>{safe_addr}</strong>{unit_html}</div></div>
+        <div class="meta-item"><span>🕒</span><div>{start_str} · {task.duration_minutes} min · {access_label}</div></div>
+        <div class="meta-item"><span>👤</span><div>Posted by {safe_nick} · {html.escape(status_badge)}</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Inspection Checklist & Notes</div>
+      <div class="desc">{safe_desc}</div>
+    </div>
+  </div>
+
+  <div class="footer-bar">
+    <div class="footer-inner">
+      <a class="btn btn-primary" id="openAppBtn" href="{deep_link}">Open in LocalEyes</a>
+      <a class="btn btn-secondary" id="downloadBtn" href="{html.escape(ios_store_url)}">Download App</a>
+    </div>
+  </div>
+
+  <script>
+    (function() {{
+      var isAndroid = /Android/i.test(navigator.userAgent || "");
+      var dl = document.getElementById("downloadBtn");
+      if (isAndroid && dl) {{
+        dl.href = "{html.escape(android_store_url)}";
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=page_html)
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8080)
